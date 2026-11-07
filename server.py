@@ -36,6 +36,7 @@ from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import quote, urlencode, unquote, urlparse, parse_qs
 from urllib.error import HTTPError, URLError
 from urllib.request import ProxyHandler, Request, build_opener, urlopen
+import uuid
 from uuid import uuid4
 from library_archive import (SONG_FIELDS as ARCHIVE_SONG_FIELDS, MAX_PACKAGE, cleanup as cleanup_archives,
                              export_library, inspect_package, import_package, package_path)
@@ -1376,7 +1377,7 @@ class Handler(SimpleHTTPRequestHandler):
                     webrtc_session["answer"] = None
                     webrtc_session["host_candidates"] = []
                     webrtc_session["phone_candidates"] = body.get("candidates", [])
-                    webrtc_session["offer_id"] = str(uuid.uuid4())
+                    webrtc_session["offer_id"] = str(uuid4())
                     webrtc_session["updated"] = time.time()
                 return self.send_json({"ok": True, "offerId": webrtc_session["offer_id"]})
             except Exception as e:
