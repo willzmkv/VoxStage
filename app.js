@@ -1369,9 +1369,12 @@ deleteSong = async function (id) {
 
 async function ensureAudioEngine() {
   audioContext ||= new AudioContext({latencyHint: 'interactive'});
+  window.VoxStageAudioContext = audioContext;
+  window.audioContext = audioContext;
   if (audioContext.state !== 'running') await audioContext.resume();
   if (playbackSpeed !== 1 || playbackSemitones !== 0) await ensureTempoEngine();
 }
+window.ensureAudioEngine = ensureAudioEngine;
 async function ensureTempoEngine() {
   if (tempoWorkletReady) return;
   if (!audioContext?.audioWorklet) throw new Error('Este aparelho não disponibilizou processamento de tom em tempo real.');
@@ -4378,9 +4381,14 @@ let remoteInfo = null, remotePollBusy = false, remoteStatePublishAt = 0, remoteP
 async function refreshRemoteInfo() {
   const info = await api('/api/remote/host-info');
   remoteInfo = info;
-  if (info.url) { const qrUrl = new URL(info.url); qrUrl.searchParams.set('lang', interfaceLanguage); window.drawVoxstageQr($('remoteQr'), qrUrl.toString()); }
+  const qrTarget = info.httpsUrl || info.url;
+  if (qrTarget) {
+    const qrUrl = new URL(qrTarget);
+    qrUrl.searchParams.set('lang', interfaceLanguage);
+    window.drawVoxstageQr($('remoteQr'), qrUrl.toString());
+  }
   if (info.httpsUrl) {
-    $('remoteUrl').innerHTML = `<span>${info.url ? info.url.split('#')[0] : ''}</span><br><small style="color:var(--lime);font-size:11px;display:block;margin-top:4px">Para microfone no celular: ${info.httpsUrl.split('#')[0]}</small>`;
+    $('remoteUrl').innerHTML = `<span>${info.httpsUrl.split('#')[0]}</span><br><small style="color:var(--lime);font-size:11px;display:block;margin-top:4px">🎤 Microfone sem fio e controle habilitados (HTTPS)</small>`;
   } else {
     $('remoteUrl').textContent = info.url ? info.url.split('#')[0] : 'Não consegui detectar o IP local. Confira a conexão Wi‑Fi.';
   }
@@ -4459,6 +4467,29 @@ if (!mobileNative || androidTv) setInterval(() => { if (!androidTv || remoteInfo
 
 let hostWebRtcPeer = null;
 let hostWebRtcBusy = false;
+let lastHandledWebRtcUpdate = 0;
+
+function waitForHostIce(pc, maxWaitMs = 800) {
+  if (pc.iceGatheringState === 'complete') return Promise.resolve();
+  return new Promise(resolve => {
+    let done = false;
+    const check = () => {
+      if (!done && pc.iceGatheringState === 'complete') {
+        done = true;
+        pc.removeEventListener('icegatheringstatechange', check);
+        resolve();
+      }
+    };
+    pc.addEventListener('icegatheringstatechange', check);
+    setTimeout(() => {
+      if (!done) {
+        done = true;
+        pc.removeEventListener('icegatheringstatechange', check);
+        resolve();
+      }
+    }, maxWaitMs);
+  });
+}
 
 async function checkWebRtcMicrophone() {
   if (hostWebRtcBusy) return;
@@ -4468,7 +4499,8 @@ async function checkWebRtcMicrophone() {
       if (hostWebRtcPeer && (!session || !session.active)) {
         try { hostWebRtcPeer.close(); } catch {}
         hostWebRtcPeer = null;
-        if (window.VoxStageVocalMonitor?.isRunning) {
+        lastHandledWebRtcUpdate = 0;
+        if (window.VoxStageVocalMonitor?.isRemoteStream) {
           window.VoxStageVocalMonitor.stop();
           toast('Microfone do celular desconectado.');
         }
@@ -4476,9 +4508,19 @@ async function checkWebRtcMicrophone() {
       return;
     }
 
-    if (hostWebRtcPeer && hostWebRtcPeer.connectionState === 'connected') return;
+    // If hostWebRtcPeer is already active for this session update, do NOT tear it down!
+    if (hostWebRtcPeer) {
+      const conn = hostWebRtcPeer.connectionState;
+      const ice = hostWebRtcPeer.iceConnectionState;
+      const isAlive = (conn === 'connected' || conn === 'connecting' || ice === 'checking' || ice === 'connected' || ice === 'completed');
+      if (isAlive && session.updated <= lastHandledWebRtcUpdate) {
+        return;
+      }
+    }
 
     hostWebRtcBusy = true;
+    lastHandledWebRtcUpdate = session.updated;
+
     const { offer, candidates = [] } = await api('/api/remote/webrtc/offer');
     if (!offer) { hostWebRtcBusy = false; return; }
 
@@ -4505,11 +4547,24 @@ async function checkWebRtcMicrophone() {
     };
 
     pc.ontrack = event => {
-      const remoteStream = event.streams[0];
+      const remoteStream = (event.streams && event.streams[0]) ? event.streams[0] : new MediaStream([event.track]);
       if (remoteStream) {
+        // Keep an audio element sink to ensure Chromium's WebRtcAudioRenderer decodes RTP Opus audio
+        let webrtcSink = document.getElementById('webrtcAudioSink');
+        if (!webrtcSink) {
+          webrtcSink = document.createElement('audio');
+          webrtcSink.id = 'webrtcAudioSink';
+          webrtcSink.autoplay = true;
+          webrtcSink.style.display = 'none';
+          document.body.appendChild(webrtcSink);
+        }
+        webrtcSink.srcObject = remoteStream;
+        webrtcSink.volume = 0.0001; // tiny non-zero volume pumps stream to WebAudio without raw echo
+        webrtcSink.play().catch(() => {});
+
         if (window.VoxStageVocalMonitor) {
           window.VoxStageVocalMonitor.connectRemoteStream(remoteStream);
-          toast('🎤 Microfone do Celular Conectado ao Vivo!');
+          toast('🎤 Microfone do Celular Conectado ao Retorno!');
         }
       }
     };
@@ -4521,12 +4576,15 @@ async function checkWebRtcMicrophone() {
 
     const answer = await pc.createAnswer();
     await pc.setLocalDescription(answer);
+    await waitForHostIce(pc, 800);
+
+    const fullAnswerSdp = pc.localDescription ? { sdp: pc.localDescription.sdp, type: pc.localDescription.type } : { sdp: answer.sdp, type: answer.type };
 
     await api('/api/remote/webrtc/answer', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
-        answer: { sdp: answer.sdp, type: answer.type },
+        answer: fullAnswerSdp,
         candidates: hostCandidates
       })
     });

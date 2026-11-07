@@ -56,6 +56,29 @@ if(english){$('tvMvsepHeading').textContent='MVSEP key on Google TV';$('tvMvsepC
 $('sendTvMvsep').onclick=async()=>{const key=$('tvMvsepKey').value.trim();if(!key){$('tvMvsepStatus').textContent=english?'Paste your key first.':'Cole sua chave antes de enviar.';return}$('sendTvMvsep').disabled=true;$('tvMvsepStatus').textContent=english?'Sending key…':'Enviando chave…';try{await api('/api/remote/mvsep/config',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({token:key})});$('tvMvsepKey').value='';$('tvMvsepStatus').textContent=english?'Key saved on the TV.':'Chave salva na TV.'}catch(error){$('tvMvsepStatus').textContent=error.message}finally{$('sendTvMvsep').disabled=false}};
 
 let micStream = null, micPeer = null, micAudioCtx = null, micLevelTimer = null, micPollingTimer = null;
+
+function waitForPhoneIce(pc, maxWaitMs = 800) {
+  if (pc.iceGatheringState === 'complete') return Promise.resolve();
+  return new Promise(resolve => {
+    let done = false;
+    const check = () => {
+      if (!done && pc.iceGatheringState === 'complete') {
+        done = true;
+        pc.removeEventListener('icegatheringstatechange', check);
+        resolve();
+      }
+    };
+    pc.addEventListener('icegatheringstatechange', check);
+    setTimeout(() => {
+      if (!done) {
+        done = true;
+        pc.removeEventListener('icegatheringstatechange', check);
+        resolve();
+      }
+    }, maxWaitMs);
+  });
+}
+
 async function startPhoneMicrophone() {
   if (!navigator.mediaDevices?.getUserMedia) {
     if (!window.isSecureContext) {
@@ -116,26 +139,32 @@ async function startPhoneMicrophone() {
     }
   };
 
-  pc.onconnectionstatechange = () => {
-    if (pc.connectionState === 'connected') {
+  const updatePhoneLiveState = () => {
+    const isConn = pc.connectionState === 'connected' || pc.iceConnectionState === 'connected' || pc.iceConnectionState === 'completed';
+    if (isConn) {
       $('micBadge').textContent = 'AO VIVO';
       $('micBadge').style.background = '#25441e';
       $('micBadge').style.color = 'var(--lime)';
-      $('micStatus').textContent = 'Voz transmitida ao vivo para o VoxStage!';
+      $('micStatus').textContent = 'Voz transmitida ao vivo para o retorno do VoxStage!';
       $('toggleMicBtn').classList.add('secondary');
       $('toggleMicBtn').innerHTML = '<span>⏹ Desligar Microfone</span>';
-    } else if (pc.connectionState === 'disconnected' || pc.connectionState === 'failed') {
+    } else if (pc.connectionState === 'failed' || pc.iceConnectionState === 'failed') {
       stopPhoneMicrophone('Conexão de microfone perdida.');
     }
   };
+  pc.onconnectionstatechange = updatePhoneLiveState;
+  pc.oniceconnectionstatechange = updatePhoneLiveState;
 
   const offer = await pc.createOffer();
   await pc.setLocalDescription(offer);
+  await waitForPhoneIce(pc, 800);
+
+  const fullOfferSdp = pc.localDescription ? { sdp: pc.localDescription.sdp, type: pc.localDescription.type } : { sdp: offer.sdp, type: offer.type };
 
   await api('/api/remote/webrtc/offer', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ offer: { sdp: offer.sdp, type: offer.type }, candidates })
+    body: JSON.stringify({ offer: fullOfferSdp, candidates })
   });
 
   let answerReceived = false, attempts = 0;
@@ -158,7 +187,7 @@ async function startPhoneMicrophone() {
         }
       }
     } catch {}
-  }, 500);
+  }, 400);
 }
 
 function stopPhoneMicrophone(msg = 'Microfone desligado.') {

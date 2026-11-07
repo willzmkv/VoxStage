@@ -81,6 +81,7 @@
   let limiter = null;
   let reverbBuffer = null;
   let isRunning = false;
+  let isRemoteStream = false;
 
   // Generate synthetic stereo studio/stage impulse response
   function buildReverbBuffer(ctx, duration = 2.2, decay = 2.5) {
@@ -107,9 +108,15 @@
   }
 
   function getAudioContext() {
-    if (typeof audioContext !== 'undefined' && audioContext) return audioContext;
     if (typeof window.VoxStageAudioContext !== 'undefined' && window.VoxStageAudioContext) return window.VoxStageAudioContext;
-    return null;
+    if (typeof window.audioContext !== 'undefined' && window.audioContext) return window.audioContext;
+    if (typeof audioContext !== 'undefined' && audioContext) return audioContext;
+    try {
+      window.VoxStageAudioContext = new (window.AudioContext || window.webkitAudioContext)({ latencyHint: 'interactive' });
+      return window.VoxStageAudioContext;
+    } catch {
+      return null;
+    }
   }
 
   async function startMonitoring(customStream = null) {
@@ -118,6 +125,8 @@
     // Ensure audio engine
     if (typeof ensureAudioEngine === 'function') {
       try { await ensureAudioEngine(); } catch {}
+    } else if (typeof window.ensureAudioEngine === 'function') {
+      try { await window.ensureAudioEngine(); } catch {}
     }
 
     const ctx = getAudioContext();
@@ -131,7 +140,9 @@
 
     if (customStream) {
       activeStream = customStream;
+      isRemoteStream = true;
     } else {
+      isRemoteStream = false;
       try {
         const constraints = {
           audio: {
@@ -166,7 +177,8 @@
       // 1. Source and input gain
       micSource = ctx.createMediaStreamSource(activeStream);
       inputGain = ctx.createGain();
-      inputGain.gain.setValueAtTime(1.0, ctx.currentTime);
+      // Provide clean boost for remote phone mic streams
+      inputGain.gain.setValueAtTime(isRemoteStream ? 1.35 : 1.0, ctx.currentTime);
 
       // 2. High-pass filter (cuts sub-rumble and breath pops below 85Hz)
       highPass = ctx.createBiquadFilter();
@@ -224,6 +236,11 @@
       delayReturn.gain.setValueAtTime(0.75, ctx.currentTime);
 
       // 9. Master output & safety limiter
+      if (isRemoteStream && (!settings.volume || settings.volume < 0.2)) {
+        settings.volume = 1.0;
+        saveSettings();
+        updateVolumeSliders();
+      }
       masterGain = ctx.createGain();
       masterGain.gain.setValueAtTime(0.001, ctx.currentTime);
       masterGain.gain.exponentialRampToValueAtTime(Math.max(0.001, settings.volume), ctx.currentTime + 0.05);
@@ -277,18 +294,20 @@
     }
   }
 
-  function stopMonitoring() {
+  function stopMonitoring(instant = false) {
     const ctx = getAudioContext();
-    if (masterGain && ctx && ctx.state === 'running') {
+    if (masterGain && ctx && ctx.state === 'running' && !instant) {
       try {
         masterGain.gain.setValueAtTime(masterGain.gain.value, ctx.currentTime);
         masterGain.gain.linearRampToValueAtTime(0.0001, ctx.currentTime + 0.03);
       } catch {}
     }
 
-    setTimeout(() => {
+    const doCleanup = () => {
       try {
-        activeStream?.getTracks().forEach(track => track.stop());
+        if (activeStream && !isRemoteStream) {
+          activeStream.getTracks().forEach(track => track.stop());
+        }
       } catch {}
       activeStream = null;
 
@@ -313,10 +332,17 @@
 
       micSource = null;
       isRunning = false;
+      isRemoteStream = false;
       settings.enabled = false;
       saveSettings();
       updateUiState();
-    }, 40);
+    };
+
+    if (instant) {
+      doCleanup();
+    } else {
+      setTimeout(doCleanup, 40);
+    }
   }
 
   function setVolume(val) {
@@ -528,7 +554,14 @@
 
   async function populateDevices() {
     const select = document.getElementById('vocalFxDeviceSelect');
-    if (!select || !navigator.mediaDevices?.enumerateDevices) return;
+    if (!select) return;
+    if (isRemoteStream) {
+      select.innerHTML = '<option value="remote_phone" selected>📱 Microfone do Celular (Sem Fio Conectado)</option>';
+      select.disabled = true;
+      return;
+    }
+    select.disabled = false;
+    if (!navigator.mediaDevices?.enumerateDevices) return;
     try {
       const devices = await navigator.mediaDevices.enumerateDevices();
       const audioInputs = devices.filter(d => d.kind === 'audioinput');
@@ -566,8 +599,9 @@
     const toggleBtn = document.getElementById('vocalFxMainToggle');
     const stageBtn = document.getElementById('stageVocalFx');
 
+    const modeName = isRemoteStream ? '📱 Celular Sem Fio' : (presets[settings.preset]?.name || 'Palco');
     if (chip) {
-      chip.textContent = isRunning ? `Ativo · ${presets[settings.preset]?.name || 'Palco'}` : 'Desativado';
+      chip.textContent = isRunning ? `Ativo · ${modeName}` : 'Desativado';
       chip.classList.toggle('live', isRunning);
     }
     if (toggleText) {
@@ -578,13 +612,13 @@
     }
     if (stageBtn) {
       stageBtn.classList.toggle('active', isRunning);
-      stageBtn.title = isRunning ? `Retorno vocal ativo (${presets[settings.preset]?.name})` : 'Configurar retorno e efeitos de voz';
+      stageBtn.title = isRunning ? `Retorno vocal ativo (${modeName})` : 'Configurar retorno e efeitos de voz';
       const label = stageBtn.querySelector('.palco-control-label');
-      if (label) label.textContent = isRunning ? `Voz: ${presets[settings.preset]?.name || 'On'}` : 'Voz';
+      if (label) label.textContent = isRunning ? (isRemoteStream ? 'Voz: Celular' : `Voz: ${presets[settings.preset]?.name || 'On'}`) : 'Voz';
     }
 
     window.dispatchEvent(new CustomEvent('voxstage-vocal-monitor-state', {
-      detail: { running: isRunning, preset: settings.preset, volume: settings.volume }
+      detail: { running: isRunning, isRemoteStream, preset: settings.preset, volume: settings.volume }
     }));
   }
 
@@ -643,11 +677,12 @@
   // Expose API
   window.VoxStageVocalMonitor = {
     get isRunning() { return isRunning; },
+    get isRemoteStream() { return isRemoteStream; },
     get settings() { return { ...settings }; },
     getVolume: () => settings.volume,
     start: startMonitoring,
     connectRemoteStream: async (stream) => {
-      if (isRunning) stopMonitoring();
+      if (isRunning) stopMonitoring(true);
       return await startMonitoring(stream);
     },
     stop: stopMonitoring,
