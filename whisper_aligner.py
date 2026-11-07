@@ -159,6 +159,15 @@ def align_tokens_dp(user_tokens: List[Dict[str, Any]], whisper_words: List[Dict[
             sim = word_similarity(u_w, w_w)
             match_score = (3.5 * sim) if sim >= 0.60 else -2.2
 
+            # Time distance penalty to prevent jumping across repeated verses / choruses
+            if sim >= 0.60 and i >= 2 and j >= 2:
+                prev_line = user_tokens[i - 2]['line_idx']
+                curr_line = user_tokens[i - 1]['line_idx']
+                if prev_line == curr_line:
+                    dt = whisper_words[j - 1]['start'] - whisper_words[j - 2]['start']
+                    if dt > 6.0:
+                        match_score -= min(8.0, (dt - 6.0) * 0.75)
+
             score_diag = dp[i - 1][j - 1] + match_score
             score_up = dp[i - 1][j] - 0.75
             score_left = dp[i][j - 1] - 0.35
@@ -193,6 +202,170 @@ def align_tokens_dp(user_tokens: List[Dict[str, Any]], whisper_words: List[Dict[
             j -= 1
 
     return matches
+
+
+def snap_acoustic_onset(audio, rough_start: float, rough_end: float, sr: int = 16000) -> float:
+    """
+    Trims phantom leading silence from Whisper word timestamps caused by cross-attention bleeding.
+    Finds the true onset of vocal energy before the speech peak.
+    """
+    if audio is None or len(audio) == 0:
+        return max(0.0, rough_start)
+    if rough_end - rough_start < 0.25:
+        return max(0.0, rough_start)
+
+    import numpy as np
+
+    s_idx = max(0, int(rough_start * sr))
+    e_idx = min(len(audio), int(rough_end * sr))
+    chunk = audio[s_idx:e_idx]
+
+    frame_len = int(sr * 0.03)  # 30ms
+    hop = int(sr * 0.01)        # 10ms
+    num_frames = (len(chunk) - frame_len) // hop
+    if num_frames < 4:
+        return max(0.0, rough_start)
+
+    rms = np.array([np.sqrt(np.mean(chunk[i * hop: i * hop + frame_len] ** 2)) for i in range(num_frames)])
+    peak = float(np.max(rms))
+    if peak < 0.012:
+        return max(0.0, rough_start)
+
+    thresh = max(0.012, peak * 0.18)
+    peak_frame = int(np.argmax(rms))
+
+    burst_start = 0
+    for f in range(peak_frame, -1, -1):
+        if rms[f] < thresh:
+            burst_start = f + 1
+            break
+
+    corrected = rough_start + (burst_start * hop) / sr
+    return round(float(corrected), 3)
+
+
+def find_burst_end(audio, rough_start: float, rough_end: float, sr: int = 16000) -> float:
+    """
+    Finds where vocal activity drops into silence (e.g. before an internal instrumental pause).
+    """
+    if audio is None or len(audio) == 0 or rough_end <= rough_start + 0.2:
+        return rough_end
+
+    import numpy as np
+
+    s_idx = max(0, int(rough_start * sr))
+    e_idx = min(len(audio), int(rough_end * sr))
+    chunk = audio[s_idx:e_idx]
+
+    frame_len = int(sr * 0.03)
+    hop = int(sr * 0.01)
+    num_frames = (len(chunk) - frame_len) // hop
+    if num_frames < 4:
+        return rough_end
+
+    rms = np.array([np.sqrt(np.mean(chunk[i * hop: i * hop + frame_len] ** 2)) for i in range(num_frames)])
+    peak = float(np.max(rms))
+    if peak < 0.012:
+        return rough_start + 0.3
+
+    thresh = max(0.012, peak * 0.15)
+    peak_frame = int(np.argmax(rms))
+
+    burst_end = num_frames - 1
+    for f in range(peak_frame, num_frames):
+        if rms[f] < thresh:
+            burst_end = f
+            break
+
+    return round(float(rough_start + (burst_end * hop) / sr), 3)
+
+
+def align_line_words_continuous(
+    words: List[str],
+    start_s: float,
+    end_s: float,
+    matched_dict: Dict[int, Dict[str, Any]],
+    audio = None,
+    sr: int = 16000
+) -> List[Dict[str, Any]]:
+    M = len(words)
+    if M == 0:
+        return []
+
+    word_syllables = [estimate_syllables(w) for w in words]
+
+    # 1. Gather valid anchors within [start_s - 0.25, end_s + 0.25]
+    anchors: Dict[int, float] = {}
+    for pos, w_data in matched_dict.items():
+        if 0 <= pos < M:
+            w_st = float(w_data["start"])
+            if start_s - 0.25 <= w_st <= end_s + 0.25:
+                anchors[pos] = w_st
+
+    # Always anchor word 0 at line start_s
+    anchors[0] = start_s
+
+    # Ensure monotonic increasing anchor times with minimum spacing based on syllables
+    sorted_positions = sorted(anchors.keys())
+    for i in range(1, len(sorted_positions)):
+        prev_p = sorted_positions[i - 1]
+        curr_p = sorted_positions[i]
+        min_gap = sum(word_syllables[k] for k in range(prev_p, curr_p)) * 0.10
+        min_gap = max(0.15, min_gap)
+        if anchors[curr_p] < anchors[prev_p] + min_gap:
+            anchors[curr_p] = round(anchors[prev_p] + min_gap, 3)
+
+    # Ensure last anchor doesn't exceed end_s
+    last_p = sorted_positions[-1]
+    last_min_gap = sum(word_syllables[k] for k in range(last_p, M)) * 0.12
+    if anchors[last_p] + last_min_gap > end_s:
+        end_s = round(anchors[last_p] + last_min_gap + 0.10, 3)
+
+    cues: List[Dict[str, Any]] = []
+    all_anchor_positions = sorted_positions + [M]
+    all_anchor_times = [anchors[p] for p in sorted_positions] + [end_s]
+
+    curr_time = start_s
+    for a_idx in range(len(all_anchor_positions) - 1):
+        pos_from = all_anchor_positions[a_idx]
+        pos_to = all_anchor_positions[a_idx + 1]
+        t_from = curr_time
+        t_to = all_anchor_times[a_idx + 1]
+
+        # Check if there is an intentional internal pause between anchors (> 1.2s gap)
+        has_internal_pause = False
+        pause_point = t_to
+        if audio is not None and (t_to - t_from) >= 1.2:
+            burst_end = find_burst_end(audio, t_from, t_to, sr)
+            if (t_to - burst_end) >= 0.50:
+                has_internal_pause = True
+                pause_point = burst_end
+
+        span_words_count = pos_to - pos_from
+        span_syllables = sum(word_syllables[k] for k in range(pos_from, pos_to))
+        span_syllables = max(1, span_syllables)
+
+        target_span_end = pause_point if has_internal_pause else t_to
+        span_duration = max(span_words_count * 0.12, target_span_end - t_from)
+
+        for p in range(pos_from, pos_to):
+            w_text = words[p]
+            w_dur = span_duration * (word_syllables[p] / span_syllables)
+            w_start = curr_time
+            w_end = min(target_span_end, w_start + w_dur) if p == pos_to - 1 else (w_start + w_dur)
+            w_end = max(w_start + 0.15, w_end)
+            cues.append({
+                "word": w_text,
+                "start": round(w_start, 3),
+                "end": round(w_end, 3),
+                "index": p
+            })
+            curr_time = w_end
+
+        if has_internal_pause:
+            curr_time = t_to
+
+    return cues
 
 
 def refine_onset(audio, rough_start_s: float, sr: int = 16000, search_before_s: float = 0.6, search_after_s: float = 0.15) -> float:
@@ -439,10 +612,11 @@ def align_song_lyrics(
             word_str = w.word.strip()
             clean = clean_word(word_str)
             if clean and w.end > w.start:
+                snapped_st = snap_acoustic_onset(audio, float(w.start), float(w.end))
                 whisper_words.append({
                     "word": word_str,
                     "clean": clean,
-                    "start": round(float(w.start), 3),
+                    "start": round(float(snapped_st), 3),
                     "end": round(float(w.end), 3)
                 })
 
@@ -466,6 +640,50 @@ def align_song_lyrics(
         l_idx = user_tokens[u_idx]["line_idx"]
         w_pos = user_tokens[u_idx]["word_pos"]
         line_matches[l_idx][w_pos] = w_word
+
+    # Filter temporal outliers within each line (reject cross-verse / repeated chorus jumps)
+    import numpy as np
+    for l_idx in range(len(lines)):
+        m_dict = line_matches[l_idx]
+        if len(m_dict) >= 2:
+            times = [w["start"] for w in m_dict.values()]
+            med_time = float(np.median(times))
+            filtered = {p: w for p, w in m_dict.items() if abs(w["start"] - med_time) <= 7.0}
+            line_matches[l_idx] = filtered
+
+    # Fix phantom silence leak on first words (e.g. cross-attention bleeding across vocal breaks)
+    for l_idx in range(len(lines)):
+        m_dict = line_matches[l_idx]
+        sorted_pos = sorted(m_dict.keys())
+        if len(sorted_pos) >= 2:
+            p0 = sorted_pos[0]
+            p1 = sorted_pos[1]
+            w0_st = m_dict[p0]["start"]
+            w1_st = m_dict[p1]["start"]
+            if w1_st - w0_st > 0.65:
+                mid_t = (w0_st + w1_st) / 2
+                mid_idx = int(mid_t * 16000)
+                mid_chunk = audio[mid_idx: mid_idx + 800]
+                mid_rms = np.sqrt(np.mean(mid_chunk ** 2)) if len(mid_chunk) > 0 else 0
+                if mid_rms < 0.015:
+                    lookback = min(1.0, max(0.35, (p1 - p0) * 0.40))
+                    s_idx = max(0, int((w1_st - lookback) * 16000))
+                    e_idx = int(w1_st * 16000)
+                    c = audio[s_idx:e_idx]
+                    frame_len = 480
+                    hop = 160
+                    nf = (len(c) - frame_len) // hop
+                    if nf >= 3:
+                        r = [np.sqrt(np.mean(c[i * hop: i * hop + frame_len] ** 2)) for i in range(nf)]
+                        peak = max(r) if r else 0
+                        if peak >= 0.015:
+                            thresh = max(0.015, peak * 0.18)
+                            f_start = 0
+                            for f in range(len(r) - 1, -1, -1):
+                                if r[f] < thresh:
+                                    f_start = f + 1
+                                    break
+                            m_dict[p0]["start"] = round(float((w1_st - lookback) + (f_start * hop) / 16000), 3)
 
     aligned_lines = []
     last_end = 0.0
@@ -562,48 +780,14 @@ def align_song_lyrics(
 
         words = item["words"]
         matched_dict = item["matched_dict"]
-        line_word_cues = []
-
-        # Smooth syllable-weighted interpolation for all words in line
-        word_syllables = [estimate_syllables(w) for w in words]
-        total_syllables = sum(word_syllables)
-
-        prev_w_end = start_s
-        for w_pos, w_text in enumerate(words):
-            if w_pos in matched_dict:
-                w_start = matched_dict[w_pos]["start"]
-                w_end = matched_dict[w_pos]["end"]
-                # For first word, ensure start snaps to line start onset
-                if w_pos == 0:
-                    w_start = start_s
-                if w_start < prev_w_end:
-                    w_start = prev_w_end
-                if w_end <= w_start:
-                    w_end = w_start + max(0.2, word_syllables[w_pos] * 0.18)
-            else:
-                next_w_start = end_s
-                for n_pos in range(w_pos + 1, len(words)):
-                    if n_pos in matched_dict:
-                        next_w_start = matched_dict[n_pos]["start"]
-                        break
-
-                rem_syllables = sum(word_syllables[k] for k in range(w_pos, len(words)) if k not in matched_dict)
-                rem_syllables = max(1, rem_syllables)
-                available_time = max(0.2, next_w_start - prev_w_end)
-                duration_slice = available_time * (word_syllables[w_pos] / rem_syllables)
-
-                w_start = prev_w_end
-                w_end = min(end_s, w_start + duration_slice)
-                if w_end <= w_start:
-                    w_end = w_start + 0.2
-
-            prev_w_end = w_end
-            line_word_cues.append({
-                "word": w_text,
-                "start": round(w_start, 3),
-                "end": round(w_end, 3),
-                "index": w_pos
-            })
+        line_word_cues = align_line_words_continuous(
+            words=words,
+            start_s=start_s,
+            end_s=end_s,
+            matched_dict=matched_dict,
+            audio=audio,
+            sr=16000
+        )
 
         word_timings_array.append({
             "lineIndex": line_idx,

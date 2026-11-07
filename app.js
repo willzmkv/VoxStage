@@ -2013,24 +2013,35 @@ function updateWordMarker(ms, lineIndex = current?.lyricIndex ?? -1) {
   };
   const timedActive = (targetWords, cues, origin = line.time) => {
     if (!cues.length) return null;
-    const positions=VoxStageLyrics.cuePositions({text:targetWords.map(node=>node.textContent).join(' '),words:cues});
-    let active = -1, lastMatched = null, matchedCount = 0, lastMatchedWordIndex = -1;
+    const positions = VoxStageLyrics.cuePositions({text: targetWords.map(node => node.textContent).join(' '), words: cues});
+    const timedList = [];
     targetWords.forEach((node, index) => {
-      const timing=positions.get(index);
+      const timing = positions.get(index);
       if (timing) {
-        lastMatched = timing; lastMatchedWordIndex = index;
-        matchedCount++;
         const adjustedStart = origin + (Number(timing.start) * 1000 - origin) * speedFactor + offsetMs;
         const adjustedEnd = origin + (Number(timing.end) * 1000 - origin) * speedFactor + offsetMs;
-        if (ms >= adjustedStart && ms <= (adjustedEnd + 240)) active = index;
+        timedList.push({ index, start: adjustedStart, end: adjustedEnd });
       }
     });
-    if (!lastMatched) return null;
-    const adjustedLastEnd = origin + (Number(lastMatched.end) * 1000 - origin) * speedFactor + offsetMs;
-    // Keep aligned timestamps authoritative; silence detection only affects the pause visual.
-    if (ms >= adjustedLastEnd) {
-      if (matchedCount === targetWords.length || lastMatchedWordIndex === targetWords.length - 1) active = lastMatchedWordIndex;
-      else return null;
+    if (!timedList.length) return null;
+
+    let active = -1;
+    for (let i = 0; i < timedList.length; i++) {
+      const curr = timedList[i];
+      const next = timedList[i + 1];
+      const maxEnd = next ? next.start : (curr.end + 400);
+      if (ms >= curr.start && ms < maxEnd) {
+        if (next && (next.start - curr.end > 500) && ms > (curr.end + 200)) {
+          // In internal pause gap between words
+          break;
+        }
+        active = curr.index;
+        break;
+      }
+    }
+    const lastItem = timedList[timedList.length - 1];
+    if (active === -1 && ms >= lastItem.start && ms <= lastItem.end + 600) {
+      active = lastItem.index;
     }
     return active;
   };
