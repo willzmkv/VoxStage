@@ -89,6 +89,7 @@ webrtc_session = {
     "answer": None,
     "phone_candidates": [],
     "host_candidates": [],
+    "offer_id": None,
     "updated": 0.0
 }
 webrtc_lock = threading.Lock()
@@ -970,6 +971,7 @@ class Handler(SimpleHTTPRequestHandler):
                     "active": webrtc_session["active"],
                     "hasOffer": webrtc_session["offer"] is not None,
                     "hasAnswer": webrtc_session["answer"] is not None,
+                    "offerId": webrtc_session.get("offer_id"),
                     "updated": webrtc_session["updated"]
                 })
         if path == "/api/remote/webrtc/offer":
@@ -1374,8 +1376,9 @@ class Handler(SimpleHTTPRequestHandler):
                     webrtc_session["answer"] = None
                     webrtc_session["host_candidates"] = []
                     webrtc_session["phone_candidates"] = body.get("candidates", [])
+                    webrtc_session["offer_id"] = str(uuid.uuid4())
                     webrtc_session["updated"] = time.time()
-                return self.send_json({"ok": True})
+                return self.send_json({"ok": True, "offerId": webrtc_session["offer_id"]})
             except Exception as e:
                 return self.send_json({"error": str(e)}, 400)
         if parsed_path == "/api/remote/webrtc/answer":
@@ -1413,6 +1416,7 @@ class Handler(SimpleHTTPRequestHandler):
                 webrtc_session["answer"] = None
                 webrtc_session["phone_candidates"] = []
                 webrtc_session["host_candidates"] = []
+                webrtc_session["offer_id"] = None
                 webrtc_session["updated"] = time.time()
             return self.send_json({"ok": True})
         if parsed_path == "/api/remote/control":

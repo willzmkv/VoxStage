@@ -4467,7 +4467,7 @@ if (!mobileNative || androidTv) setInterval(() => { if (!androidTv || remoteInfo
 
 let hostWebRtcPeer = null;
 let hostWebRtcBusy = false;
-let lastHandledWebRtcUpdate = 0;
+let currentOfferId = null;
 
 function waitForHostIce(pc, maxWaitMs = 800) {
   if (pc.iceGatheringState === 'complete') return Promise.resolve();
@@ -4495,11 +4495,11 @@ async function checkWebRtcMicrophone() {
   if (hostWebRtcBusy) return;
   try {
     const session = await api('/api/remote/webrtc/session');
-    if (!session || !session.active || !session.hasOffer) {
-      if (hostWebRtcPeer && (!session || !session.active)) {
+    if (!session || !session.active || !session.hasOffer || !session.offerId) {
+      if (hostWebRtcPeer) {
         try { hostWebRtcPeer.close(); } catch {}
         hostWebRtcPeer = null;
-        lastHandledWebRtcUpdate = 0;
+        currentOfferId = null;
         if (window.VoxStageVocalMonitor?.isRemoteStream) {
           window.VoxStageVocalMonitor.stop();
           toast('Microfone do celular desconectado.');
@@ -4508,18 +4508,18 @@ async function checkWebRtcMicrophone() {
       return;
     }
 
-    // If hostWebRtcPeer is already active for this session update, do NOT tear it down!
-    if (hostWebRtcPeer) {
+    // If hostWebRtcPeer is already active for this exact session offerId, DO NOT TEAR IT DOWN!
+    if (hostWebRtcPeer && currentOfferId === session.offerId) {
       const conn = hostWebRtcPeer.connectionState;
       const ice = hostWebRtcPeer.iceConnectionState;
-      const isAlive = (conn === 'connected' || conn === 'connecting' || ice === 'checking' || ice === 'connected' || ice === 'completed');
-      if (isAlive && session.updated <= lastHandledWebRtcUpdate) {
+      const isAlive = (conn === 'connected' || conn === 'connecting' || conn === 'new' || ice === 'checking' || ice === 'connected' || ice === 'completed');
+      if (isAlive) {
         return;
       }
     }
 
     hostWebRtcBusy = true;
-    lastHandledWebRtcUpdate = session.updated;
+    currentOfferId = session.offerId;
 
     const { offer, candidates = [] } = await api('/api/remote/webrtc/offer');
     if (!offer) { hostWebRtcBusy = false; return; }
@@ -4533,6 +4533,15 @@ async function checkWebRtcMicrophone() {
       iceServers: [{ urls: 'stun:stun.l.google.com:19302' }]
     });
     hostWebRtcPeer = pc;
+
+    pc.onconnectionstatechange = () => {
+      if (pc.connectionState === 'failed' || pc.connectionState === 'closed') {
+        if (currentOfferId === session.offerId) currentOfferId = null;
+        if (window.VoxStageVocalMonitor?.isRemoteStream) {
+          window.VoxStageVocalMonitor.stop();
+        }
+      }
+    };
 
     const hostCandidates = [];
     pc.onicecandidate = event => {
@@ -4555,11 +4564,12 @@ async function checkWebRtcMicrophone() {
           webrtcSink = document.createElement('audio');
           webrtcSink.id = 'webrtcAudioSink';
           webrtcSink.autoplay = true;
+          webrtcSink.muted = true;
           webrtcSink.style.display = 'none';
           document.body.appendChild(webrtcSink);
         }
         webrtcSink.srcObject = remoteStream;
-        webrtcSink.volume = 0.0001; // tiny non-zero volume pumps stream to WebAudio without raw echo
+        webrtcSink.muted = true;
         webrtcSink.play().catch(() => {});
 
         if (window.VoxStageVocalMonitor) {
