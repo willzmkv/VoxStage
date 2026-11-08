@@ -1444,6 +1444,7 @@ class Handler(SimpleHTTPRequestHandler):
             try:
                 body = self._read_remote_json()
                 song_id = str(body.get("songId") or "")
+                singer_name = str(body.get("singerName") or "Convidado").strip()[:60] or "Convidado"
                 library = read_library()
                 song = next((item for item in library if item.get("id") == song_id), None) if song_id else None
                 if song_id and not song:
@@ -1462,13 +1463,13 @@ class Handler(SimpleHTTPRequestHandler):
                             raise ValueError("O host está com muitos pedidos pendentes.")
                 with remote_requests_lock:
                     request_id = str(uuid4())
-                    item = {"id": request_id, "songId": song.get("id") if song else None, "title": title, "artist": artist, "status": "approved" if song else "pending", "created": time.time()}
+                    item = {"id": request_id, "songId": song.get("id") if song else None, "title": title, "artist": artist, "singerName": singer_name, "status": "approved" if song else "pending", "created": time.time()}
                     remote_requests[request_id] = item
                 if song:
                     with remote_commands_lock:
                         if len(remote_commands) >= 50:
                             remote_commands.pop(0)
-                        remote_commands.append({"action": "queue", "songId": song["id"], "created": time.time()})
+                        remote_commands.append({"action": "queue", "songId": song["id"], "singerName": singer_name, "created": time.time()})
                 return self.send_json(item, 201)
             except (ValueError, json.JSONDecodeError) as error:
                 return self.send_json({"error": str(error)}, 400)
@@ -1478,7 +1479,7 @@ class Handler(SimpleHTTPRequestHandler):
             try:
                 body = self._read_remote_json()
                 with remote_state_lock:
-                    remote_state.update({key: body[key] for key in ("songId", "title", "artist", "playing", "time", "duration") if key in body})
+                    remote_state.update({key: body[key] for key in ("songId", "title", "artist", "singer", "playing", "time", "duration") if key in body})
                 return self.send_json({"updated": True})
             except (ValueError, json.JSONDecodeError) as error:
                 return self.send_json({"error": str(error)}, 400)
@@ -1503,7 +1504,7 @@ class Handler(SimpleHTTPRequestHandler):
                     result = dict(item)
                 if decision == "approve" and result.get("songId"):
                     with remote_commands_lock:
-                        remote_commands.append({"action": "play", "songId": result["songId"], "created": time.time()})
+                        remote_commands.append({"action": "queue", "songId": result["songId"], "singerName": result.get("singerName") or "Convidado", "created": time.time()})
                 return self.send_json(result)
             except (ValueError, json.JSONDecodeError) as error:
                 return self.send_json({"error": str(error)}, 400)

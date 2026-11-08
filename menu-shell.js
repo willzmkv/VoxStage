@@ -136,14 +136,14 @@
   $('menuClearQueue').onclick=()=>{remoteSongQueue.splice(0);refreshQueue();};
   function queueArt(song){return song?.cover?`<img src="${esc(mediaUrl(song.cover))}" alt="" loading="lazy">`:`<span>${esc((song?.title||'♫')[0])}</span>`;}
   function refreshQueue(){
-    for(let i=remoteSongQueue.length-1;i>=0;i--)if(!songs.some(s=>s.id===remoteSongQueue[i]&&!s.hidden))remoteSongQueue.splice(i,1);
-    const pending=remoteSongQueue.length?remoteSongQueue.map(id=>songs.find(s=>s.id===id)).filter(Boolean):followingLibrarySongs();
-    const queueKey=JSON.stringify([en(),remoteSongQueue.length,pending.map(s=>[s.id,s.title,s.artist,s.cover])]);
+    for(let i=remoteSongQueue.length-1;i>=0;i--)if(!songs.some(s=>s.id===(typeof remoteSongQueue[i]==='object'?remoteSongQueue[i].id:remoteSongQueue[i])&&!s.hidden))remoteSongQueue.splice(i,1);
+    const pending=remoteSongQueue.length?remoteSongQueue.map(item=>{const id=typeof item==='object'?item.id:item;const s=songs.find(x=>x.id===id);if(!s)return null;return (typeof item==='object'&&item.singer)?{...s,singer:item.singer}:s;}).filter(Boolean):followingLibrarySongs();
+    const queueKey=JSON.stringify([en(),remoteSongQueue.length,pending.map(s=>[s.id,s.title,s.artist,s.cover,s.singer||''])]);
     if(lastQueueKey!==queueKey){
       lastQueueKey=queueKey;const explicit=remoteSongQueue.length>0;
       $('menuQueueLabel').textContent=explicit?txt(`Escolhidas · ${pending.length}`,`Selected · ${pending.length}`):txt('A seguir · biblioteca','Up next · library');
       $('menuClearQueue').hidden=!explicit;
-      $('menuQueueItems').innerHTML=pending.length?pending.map((s,i)=>`<li><button type="button" class="menu-queue-song" data-queue-play="${esc(s.id)}" aria-label="${txt('Tocar','Play')} ${esc(s.title)}"><span class="menu-queue-art">${queueArt(s)}</span><span><strong>${esc(s.title)}</strong><small>${esc(s.artist||txt('Artista desconhecido','Unknown artist'))}</small></span></button>${explicit?`<div class="menu-queue-tools"><button type="button" class="menu-icon-button" data-queue-up="${esc(s.id)}" ${i===0?'disabled':''} aria-label="${txt('Subir na fila','Move up')} ${esc(s.title)}">${icon('up')}</button><button type="button" class="menu-icon-button" data-queue-remove="${esc(s.id)}" aria-label="${txt('Remover da fila','Remove from queue')} ${esc(s.title)}">${icon('close')}</button></div>`:''}</li>`).join(''):`<li class="menu-queue-empty">${txt('Escolha uma música para começar a sessão.','Choose a song to start the session.')}</li>`;
+      $('menuQueueItems').innerHTML=pending.length?pending.map((s,i)=>`<li><button type="button" class="menu-queue-song" data-queue-play="${esc(s.id)}" aria-label="${txt('Tocar','Play')} ${esc(s.title)}"><span class="menu-queue-art">${queueArt(s)}</span><span><strong>${esc(s.title)}</strong><small>${esc(s.artist||txt('Artista desconhecido','Unknown artist'))}${s.singer?` · 🎤 ${esc(s.singer)}`:''}</small></span></button>${explicit?`<div class="menu-queue-tools"><button type="button" class="menu-icon-button" data-queue-up="${esc(s.id)}" ${i===0?'disabled':''} aria-label="${txt('Subir na fila','Move up')} ${esc(s.title)}">${icon('up')}</button><button type="button" class="menu-icon-button" data-queue-remove="${esc(s.id)}" aria-label="${txt('Remover da fila','Remove from queue')} ${esc(s.title)}">${icon('close')}</button></div>`:''}</li>`).join(''):`<li class="menu-queue-empty">${txt('Escolha uma música para começar a sessão.','Choose a song to start the session.')}</li>`;
       $('menuQueueNote').textContent=explicit?txt('Suas escolhas tocam primeiro. Depois, a biblioteca continua na ordem.','Your choices play first. Then the library continues in order.'):txt('Sem escolhas na fila, as próximas músicas seguem a ordem da biblioteca.','With no selections queued, the next songs follow library order.');
       queueButton.setAttribute('aria-label',txt(`Fila · ${pending.length} músicas`,`Queue · ${pending.length} songs`));
     }
@@ -162,7 +162,7 @@
   rail.addEventListener('click',e=>{
     const play=e.target.closest('[data-queue-play]'),remove=e.target.closest('[data-queue-remove]'),up=e.target.closest('[data-queue-up]');
     if(play){if(queueDialog.open)queueDialog.close();void playSong(play.dataset.queuePlay);}
-    if(remove||up){const id=remove?.dataset.queueRemove||up.dataset.queueUp,index=remoteSongQueue.indexOf(id);if(index<0)return;if(remove)remoteSongQueue.splice(index,1);else if(index>0)[remoteSongQueue[index-1],remoteSongQueue[index]]=[remoteSongQueue[index],remoteSongQueue[index-1]];refreshQueue();if(up)rail.querySelector(`[data-queue-up="${CSS.escape(id)}"]`)?.focus({preventScroll:true});else if(!$('menuClearQueue').hidden)$('menuClearQueue').focus();else if(queueDialog.open)$('menuQueueClose').focus();else rail.querySelector('h2').focus();}
+    if(remove||up){const id=remove?.dataset.queueRemove||up.dataset.queueUp,index=remoteSongQueue.findIndex(item=>(typeof item==='object'?item.id:item)===id);if(index<0)return;if(remove)remoteSongQueue.splice(index,1);else if(index>0)[remoteSongQueue[index-1],remoteSongQueue[index]]=[remoteSongQueue[index],remoteSongQueue[index-1]];refreshQueue();if(up)rail.querySelector(`[data-queue-up="${CSS.escape(id)}"]`)?.focus({preventScroll:true});else if(!$('menuClearQueue').hidden)$('menuClearQueue').focus();else if(queueDialog.open)$('menuQueueClose').focus();else rail.querySelector('h2').focus();}
   });
   function refreshLibrary(){
     // Anchor both columns' option menus inside the viewport, above the player.
@@ -190,9 +190,9 @@
   const oldRender=render;render=function(){oldRender();refreshLibrary();};
   window.addEventListener('voxstage-queue-changed',refreshQueue);
   window.addEventListener('voxstage-score-playback',()=>queueMicrotask(refreshQueue));
-  const oldPlay=playSong;playSong=async function(id){
-    if(!songs.some(s=>s.id===id))return;const index=remoteSongQueue.indexOf(id);if(index>=0)remoteSongQueue.splice(index,1);
-    try{return await oldPlay(id);}finally{refreshLibrary();}
+  const oldPlay=playSong;playSong=async function(id, optionalSinger=null){
+    if(!songs.some(s=>s.id===id))return;const index=remoteSongQueue.findIndex(item=>(typeof item==='object'?item.id:item)===id);if(index>=0)remoteSongQueue.splice(index,1);
+    try{return await oldPlay(id, optionalSinger);}finally{refreshLibrary();}
   };
   const oldStop=stopSong;stopSong=function(){oldStop();$('nowTitle').textContent=txt('Escolha uma música','Choose a song');$('nowArtist').textContent=txt('Seu palco está esperando','The stage is waiting');setMiniStage(null);refreshQueue();};
   const oldNavigate=navigateSong;navigateSong=function(direction){const next=direction>0?nextPlaybackSong():null;if(next){void playSong(next);return;}oldNavigate(direction);};

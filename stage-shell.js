@@ -119,7 +119,9 @@
   hide.onclick=()=>setStageControlsHidden(!stage.classList.contains('mobile-controls-hidden'),'manual');
   setStageControlsHidden(stage.classList.contains('mobile-controls-hidden'));
   function title(){
-    $('stageSongTitle').textContent=current?.title||txt('Seu palco','Your stage');$('stageSongArtist').textContent=current?.artist||'';
+    $('stageSongTitle').textContent=current?.title||txt('Seu palco','Your stage');
+    const singerBadge=(current?.singer && current.singer!=='Palco')?` 🎤 ${current.singer}`:'';
+    $('stageSongArtist').textContent=(current?.artist||'')+singerBadge;
   }
   new MutationObserver(title).observe($('dispTrack'),{childList:true,characterData:true,subtree:true});title();
   let lyricLayoutFrame=false;
@@ -166,5 +168,65 @@
     if(event.key!=='Escape'||tv||!stage.classList.contains('show'))return;
     window.voxstageBack();event.preventDefault();event.stopImmediatePropagation();
   },true);
+  const ticker=document.createElement('div');
+  ticker.id='stageNextUpTicker';
+  ticker.className='palco-next-up-ticker';
+  ticker.innerHTML='<span class="ticker-badge">🎤 A SEGUIR</span><span class="ticker-content"></span><span class="ticker-queue"></span>';
+  stage.append(ticker);
+
+  function updateNextUpTicker(){
+    if(!stage.classList.contains('show')||!current){
+      ticker.classList.remove('visible');
+      return;
+    }
+    const duration=current?.buffers?.Inst?.duration||0;
+    const time=typeof playbackPosition==='function'?playbackPosition():0;
+    const remaining=duration-time;
+    const show=duration>15 && remaining<=30 && remaining>=0;
+    if(!show){
+      ticker.classList.remove('visible');
+      return;
+    }
+    let nextTitle='',nextSinger='',upcomingSingers=[];
+    if(typeof remoteSongQueue!=='undefined'&&remoteSongQueue.length>0){
+      let bestItem=remoteSongQueue[0];
+      if(typeof getSingerPerformanceCount==='function'){
+        let minCount=Infinity;
+        for(const item of remoteSongQueue){
+          const sName=typeof item==='object'?(item.singer||'Convidado'):'Convidado';
+          const cnt=getSingerPerformanceCount(sName);
+          if(cnt<minCount){minCount=cnt;bestItem=item;}
+        }
+      }
+      const sId=typeof bestItem==='object'?bestItem.id:bestItem;
+      const sObj=songs.find(s=>s.id===sId);
+      nextTitle=sObj?sObj.title:'';
+      nextSinger=typeof bestItem==='object'?(bestItem.singer||'Convidado'):'Convidado';
+      const others=remoteSongQueue.filter(item=>item!==bestItem);
+      upcomingSingers=[...new Set(others.map(item=>typeof item==='object'?item.singer:'Convidado'))].filter(Boolean);
+    } else if(typeof followingLibrarySongs==='function'){
+      const upcoming=followingLibrarySongs();
+      if(upcoming.length>0){
+        nextTitle=upcoming[0].title;
+        nextSinger=txt('Próximo cantor','Next singer');
+      }
+    }
+    if(!nextTitle){
+      ticker.classList.remove('visible');
+      return;
+    }
+    ticker.querySelector('.ticker-badge').textContent=txt('🎤 A SEGUIR','🎤 NEXT UP');
+    ticker.querySelector('.ticker-content').textContent=`${nextSinger} ${txt('cantando','singing')} "${nextTitle}"`;
+    const queueEl=ticker.querySelector('.ticker-queue');
+    if(upcomingSingers.length>0){
+      queueEl.textContent=`${txt('• Na fila:','• In queue:')} ${upcomingSingers.slice(0,3).join(', ')}`;
+      queueEl.hidden=false;
+    } else {
+      queueEl.hidden=true;
+    }
+    ticker.classList.add('visible');
+  }
+  setInterval(updateNextUpTicker,450);
+
   title();updateInsets();window.__voxstageStageReady=true;
 })();

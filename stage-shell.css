@@ -138,3 +138,68 @@ body.voxstage-v2 #display.palco-livre:not([data-stage-device="pc"]).score-lane-a
  body.voxstage-v2 #display.palco-livre[data-stage-device="phone"] #scoreGraph{height:50px!important}
  body.voxstage-v2 #display.palco-livre[data-stage-device="phone"].score-lane-active{--palco-top:var(--score-lane-space,160px)}
 }
+
+/* Next Up Ticker banner on stage */
+body.voxstage-v2 #display.palco-livre .palco-next-up-ticker {
+  position: absolute;
+  bottom: calc(var(--palco-panel-height, 100px) + var(--palco-bottom, 24px) + 16px);
+  left: 50%;
+  transform: translateX(-50%) translateY(24px) scale(0.96);
+  opacity: 0;
+  pointer-events: none;
+  background: rgba(18, 22, 28, 0.92);
+  backdrop-filter: blur(16px);
+  -webkit-backdrop-filter: blur(16px);
+  border: 1px solid rgba(212, 251, 105, 0.4);
+  box-shadow: 0 14px 40px rgba(0, 0, 0, 0.6), 0 0 20px rgba(212, 251, 105, 0.18);
+  border-radius: 999px;
+  padding: 8px 20px;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  z-index: 38;
+  transition: opacity 0.4s ease, transform 0.4s cubic-bezier(0.16, 1, 0.3, 1);
+  max-width: min(860px, 92vw);
+  white-space: nowrap;
+}
+body.voxstage-v2 #display.palco-livre .palco-next-up-ticker.visible {
+  opacity: 1;
+  transform: translateX(-50%) translateY(0) scale(1);
+}
+body.voxstage-v2 #display.palco-livre .palco-next-up-ticker .ticker-badge {
+  background: var(--lime);
+  color: #12150e;
+  font-weight: 850;
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 0.8px;
+  padding: 4px 9px;
+  border-radius: 6px;
+  flex: none;
+}
+body.voxstage-v2 #display.palco-livre .palco-next-up-ticker .ticker-content {
+  font-size: 14px;
+  font-weight: 650;
+  color: #f2f5ec;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+body.voxstage-v2 #display.palco-livre .palco-next-up-ticker .ticker-queue {
+  font-size: 12px;
+  color: #a4adba;
+  padding-left: 10px;
+  border-left: 1px solid rgba(255, 255, 255, 0.16);
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+@media (max-width: 600px) {
+  body.voxstage-v2 #display.palco-livre .palco-next-up-ticker {
+    bottom: calc(var(--palco-panel-height, 100px) + 12px);
+    padding: 6px 14px;
+    gap: 8px;
+    font-size: 12px;
+  }
+  body.voxstage-v2 #display.palco-livre .palco-next-up-ticker .ticker-queue {
+    display: none;
+  }
+}

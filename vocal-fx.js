@@ -82,6 +82,12 @@
   let reverbBuffer = null;
   let isRunning = false;
   let isRemoteStream = false;
+  let gateGain = null;
+  let gateAnalyser = null;
+  let gateTimer = null;
+  let vocalLowPass = null;
+  let antiHowl1 = null;
+  let antiHowl2 = null;
 
   // Generate synthetic stereo studio/stage impulse response
   function buildReverbBuffer(ctx, duration = 2.2, decay = 2.5) {
@@ -174,30 +180,56 @@
     }
 
     try {
-      // 1. Source and input gain
+      // 1. Source, Noise Gate and Input Gain
       micSource = ctx.createMediaStreamSource(activeStream);
+
+      gateAnalyser = ctx.createAnalyser();
+      gateAnalyser.fftSize = 256;
+
+      gateGain = ctx.createGain();
+      gateGain.gain.setValueAtTime(1.0, ctx.currentTime);
+
       inputGain = ctx.createGain();
       // Provide clean boost for remote phone mic streams
       inputGain.gain.setValueAtTime(isRemoteStream ? 1.35 : 1.0, ctx.currentTime);
 
-      // 2. High-pass filter (cuts sub-rumble and breath pops below 85Hz)
+      // 2. High-pass filter (cuts sub-rumble, table thumps and subwoofer acoustic loop: 115Hz for phone, 85Hz for PC mic)
       highPass = ctx.createBiquadFilter();
       highPass.type = 'highpass';
-      highPass.frequency.setValueAtTime(85, ctx.currentTime);
-      highPass.Q.setValueAtTime(0.7, ctx.currentTime);
+      highPass.frequency.setValueAtTime(isRemoteStream ? 115 : 85, ctx.currentTime);
+      highPass.Q.setValueAtTime(0.8, ctx.currentTime);
 
-      // 3. Presence EQ (enhances speech intelligibility and vocal body at 3.2 kHz)
+      // 2.1 Vocal Low-pass filter (eliminates harsh 8-16kHz whistling resonance from smartphone capsules)
+      vocalLowPass = ctx.createBiquadFilter();
+      vocalLowPass.type = 'lowpass';
+      vocalLowPass.frequency.setValueAtTime(7800, ctx.currentTime);
+      vocalLowPass.Q.setValueAtTime(0.7, ctx.currentTime);
+
+      // 2.2 Active Anti-Howling Notch Filters (cuts sharp acoustic feedback spikes in danger zone 1.5-5.5kHz)
+      antiHowl1 = ctx.createBiquadFilter();
+      antiHowl1.type = 'notch';
+      antiHowl1.frequency.setValueAtTime(20, ctx.currentTime); // parked initially
+      antiHowl1.Q.setValueAtTime(18, ctx.currentTime);
+
+      antiHowl2 = ctx.createBiquadFilter();
+      antiHowl2.type = 'notch';
+      antiHowl2.frequency.setValueAtTime(20, ctx.currentTime); // parked initially
+      antiHowl2.Q.setValueAtTime(18, ctx.currentTime);
+
+      // 3. Presence EQ (enhances speech intelligibility and vocal body; softened for phone to prevent feedback)
       presenceEQ = ctx.createBiquadFilter();
       presenceEQ.type = 'peaking';
       presenceEQ.frequency.setValueAtTime(3200, ctx.currentTime);
       presenceEQ.Q.setValueAtTime(1.1, ctx.currentTime);
-      presenceEQ.gain.setValueAtTime(presets[settings.preset]?.presence ?? 3.5, ctx.currentTime);
+      const targetPresence = isRemoteStream ? Math.min(2.0, presets[settings.preset]?.presence ?? 2.0) : (presets[settings.preset]?.presence ?? 3.5);
+      presenceEQ.gain.setValueAtTime(targetPresence, ctx.currentTime);
 
-      // 4. Air shelf (adds smooth studio polish and breath above 9.5 kHz)
+      // 4. Air shelf (adds smooth studio polish; softened for phone to prevent feedback)
       airShelf = ctx.createBiquadFilter();
       airShelf.type = 'highshelf';
       airShelf.frequency.setValueAtTime(9500, ctx.currentTime);
-      airShelf.gain.setValueAtTime(presets[settings.preset]?.air ?? 2.0, ctx.currentTime);
+      const targetAir = isRemoteStream ? Math.min(1.5, presets[settings.preset]?.air ?? 1.5) : (presets[settings.preset]?.air ?? 2.0);
+      airShelf.gain.setValueAtTime(targetAir, ctx.currentTime);
 
       // 5. Vocal dynamics compressor (evens out soft whispers vs loud belting)
       compressor = ctx.createDynamicsCompressor();
@@ -243,7 +275,7 @@
       }
       masterGain = ctx.createGain();
       masterGain.gain.setValueAtTime(0.001, ctx.currentTime);
-      masterGain.gain.exponentialRampToValueAtTime(Math.max(0.001, settings.volume), ctx.currentTime + 0.05);
+      masterGain.gain.linearRampToValueAtTime(Math.max(0.001, settings.volume), ctx.currentTime + 0.05);
 
       limiter = ctx.createDynamicsCompressor();
       limiter.threshold.setValueAtTime(-1.5, ctx.currentTime);
@@ -252,10 +284,16 @@
       limiter.release.setValueAtTime(0.05, ctx.currentTime);
 
       // Routing:
-      // Mic -> Input -> HP -> Presence -> Air -> Compressor
-      micSource.connect(inputGain);
+      // Mic -> gateAnalyser (analysis)
+      // Mic -> gateGain -> inputGain -> highPass -> vocalLowPass -> antiHowl1 -> antiHowl2 -> presenceEQ -> airShelf -> compressor
+      micSource.connect(gateAnalyser);
+      micSource.connect(gateGain);
+      gateGain.connect(inputGain);
       inputGain.connect(highPass);
-      highPass.connect(presenceEQ);
+      highPass.connect(vocalLowPass);
+      vocalLowPass.connect(antiHowl1);
+      antiHowl1.connect(antiHowl2);
+      antiHowl2.connect(presenceEQ);
       presenceEQ.connect(airShelf);
       airShelf.connect(compressor);
 
@@ -282,6 +320,8 @@
       masterGain.connect(limiter);
       limiter.connect(ctx.destination);
 
+      startNoiseGateAndAntiHowl(ctx);
+
       isRunning = true;
       settings.enabled = true;
       saveSettings();
@@ -294,6 +334,82 @@
     }
   }
 
+  function startNoiseGateAndAntiHowl(ctx) {
+    if (gateTimer) { clearInterval(gateTimer); gateTimer = null; }
+    if (!gateAnalyser || !gateGain) return;
+    const timeDomain = new Uint8Array(gateAnalyser.fftSize);
+    const freqDomain = new Uint8Array(gateAnalyser.frequencyBinCount);
+    let lastVocalTime = 0;
+    const binSize = ctx.sampleRate / gateAnalyser.fftSize;
+
+    // Danger zone for howling: 1500Hz to 5500Hz
+    const minBin = Math.max(1, Math.floor(1500 / binSize));
+    const maxBin = Math.min(gateAnalyser.frequencyBinCount - 1, Math.floor(5500 / binSize));
+
+    let howlCandidate = 0;
+    let howlCounter = 0;
+
+    gateTimer = setInterval(() => {
+      if (!isRunning || !gateAnalyser || !gateGain || ctx.state !== 'running') return;
+
+      // 1. RMS Calculation for Dynamic Noise Gate
+      gateAnalyser.getByteTimeDomainData(timeDomain);
+      let sumSquares = 0;
+      for (let i = 0; i < timeDomain.length; i++) {
+        const norm = (timeDomain[i] - 128) / 128;
+        sumSquares += norm * norm;
+      }
+      const rms = Math.sqrt(sumSquares / timeDomain.length);
+      const now = ctx.currentTime;
+
+      // Threshold: for phone mic, ~ -40dB (RMS ~ 0.009); for PC mic, -44dB (RMS ~ 0.006)
+      const threshold = isRemoteStream ? 0.009 : 0.006;
+      if (rms >= threshold) {
+        lastVocalTime = now;
+        gateGain.gain.setTargetAtTime(1.0, now, 0.006);
+      } else {
+        // Hold for 280ms after last vocal sound before closing gate to preserve word endings
+        if (now - lastVocalTime > 0.280) {
+          gateGain.gain.setTargetAtTime(0.0001, now, 0.045);
+        }
+      }
+
+      // 2. Anti-Howling Feedback Detection (Active Notch Filter)
+      gateAnalyser.getByteFrequencyData(freqDomain);
+      let peakBin = 0, peakVal = 0, sumVal = 0;
+      for (let b = minBin; b <= maxBin; b++) {
+        const val = freqDomain[b];
+        sumVal += val;
+        if (val > peakVal) {
+          peakVal = val;
+          peakBin = b;
+        }
+      }
+      const avgVal = sumVal / (maxBin - minBin + 1);
+
+      // A howl is an intense narrow spike (> 60 above average and > 140 absolute out of 255)
+      if (peakVal > 140 && (peakVal - avgVal) > 65) {
+        if (Math.abs(peakBin - howlCandidate) <= 1) {
+          howlCounter++;
+          if (howlCounter >= 3) { // Persists for ~80ms
+            const detectedFreq = peakBin * binSize;
+            if (antiHowl1 && Math.abs(antiHowl1.frequency.value - detectedFreq) > 80) {
+              antiHowl1.frequency.setTargetAtTime(detectedFreq, now, 0.02);
+            } else if (antiHowl2 && Math.abs(antiHowl2.frequency.value - detectedFreq) > 80) {
+              antiHowl2.frequency.setTargetAtTime(detectedFreq, now, 0.02);
+            }
+            howlCounter = 0;
+          }
+        } else {
+          howlCandidate = peakBin;
+          howlCounter = 1;
+        }
+      } else {
+        howlCounter = 0;
+      }
+    }, 28);
+  }
+
   function stopMonitoring(instant = false) {
     const ctx = getAudioContext();
     if (masterGain && ctx && ctx.state === 'running' && !instant) {
@@ -304,6 +420,7 @@
     }
 
     const doCleanup = () => {
+      if (gateTimer) { clearInterval(gateTimer); gateTimer = null; }
       try {
         if (activeStream && !isRemoteStream) {
           activeStream.getTracks().forEach(track => track.stop());
@@ -312,6 +429,11 @@
       activeStream = null;
 
       try {
+        gateGain?.disconnect();
+        gateAnalyser?.disconnect();
+        vocalLowPass?.disconnect();
+        antiHowl1?.disconnect();
+        antiHowl2?.disconnect();
         micSource?.disconnect();
         highPass?.disconnect();
         presenceEQ?.disconnect();
@@ -330,6 +452,11 @@
         limiter?.disconnect();
       } catch {}
 
+      gateGain = null;
+      gateAnalyser = null;
+      vocalLowPass = null;
+      antiHowl1 = null;
+      antiHowl2 = null;
       micSource = null;
       isRunning = false;
       isRemoteStream = false;
