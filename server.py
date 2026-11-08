@@ -1479,7 +1479,7 @@ class Handler(SimpleHTTPRequestHandler):
             try:
                 body = self._read_remote_json()
                 with remote_state_lock:
-                    remote_state.update({key: body[key] for key in ("songId", "title", "artist", "singer", "playing", "time", "duration") if key in body})
+                    remote_state.update({key: body[key] for key in ("songId", "title", "artist", "singer", "playing", "time", "duration", "lastScore") if key in body})
                 return self.send_json({"updated": True})
             except (ValueError, json.JSONDecodeError) as error:
                 return self.send_json({"error": str(error)}, 400)

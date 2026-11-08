@@ -203,3 +203,280 @@ body.voxstage-v2 #display.palco-livre .palco-next-up-ticker .ticker-queue {
     display: none;
   }
 }
+
+/* Stage Celebration Overlays (Intro Splash & Outro Scoreboard) */
+.stage-celebration-overlay {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  background: rgba(8, 10, 14, 0.78);
+  backdrop-filter: blur(20px);
+  -webkit-backdrop-filter: blur(20px);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  z-index: 90;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 0.35s ease, transform 0.35s cubic-bezier(0.16, 1, 0.3, 1);
+  transform: scale(0.96);
+}
+.stage-celebration-overlay.active {
+  opacity: 1;
+  pointer-events: auto;
+  transform: scale(1);
+}
+.stage-celebration-overlay.hiding {
+  opacity: 0;
+  transform: scale(1.05);
+}
+
+.stage-celebration-card {
+  position: relative;
+  background: linear-gradient(145deg, rgba(28, 34, 44, 0.95), rgba(16, 20, 26, 0.96));
+  border: 1px solid rgba(212, 251, 105, 0.45);
+  box-shadow: 0 24px 60px rgba(0, 0, 0, 0.75), 0 0 35px rgba(212, 251, 105, 0.22);
+  border-radius: 24px;
+  padding: 36px 48px;
+  text-align: center;
+  max-width: min(640px, 92vw);
+  width: 100%;
+  box-sizing: border-box;
+}
+
+/* Intro Splash Card */
+.intro-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  background: rgba(212, 251, 105, 0.15);
+  border: 1px solid rgba(212, 251, 105, 0.5);
+  color: var(--lime);
+  font-size: 12px;
+  font-weight: 850;
+  text-transform: uppercase;
+  letter-spacing: 1.5px;
+  padding: 6px 14px;
+  border-radius: 999px;
+  margin-bottom: 14px;
+}
+.intro-pulse-dot {
+  width: 8px;
+  height: 8px;
+  background: var(--lime);
+  border-radius: 50%;
+  box-shadow: 0 0 10px var(--lime);
+  animation: pulseDot 1.2s infinite ease-in-out;
+}
+@keyframes pulseDot {
+  0%, 100% { transform: scale(1); opacity: 1; }
+  50% { transform: scale(1.5); opacity: 0.6; }
+}
+.intro-singer-name {
+  font-size: clamp(34px, 5.5vw, 56px);
+  font-weight: 900;
+  line-height: 1.1;
+  margin: 0 0 12px;
+  background: linear-gradient(135deg, #ffffff 30%, var(--lime) 100%);
+  -webkit-background-clip: text;
+  -webkit-text-fill-color: transparent;
+  filter: drop-shadow(0 4px 18px rgba(212, 251, 105, 0.35));
+}
+.intro-song-title {
+  font-size: clamp(20px, 3.2vw, 28px);
+  font-weight: 750;
+  color: #f0f4eb;
+  margin: 0 0 4px;
+}
+.intro-song-artist {
+  font-size: 15px;
+  color: #a4afbd;
+  margin: 0 0 24px;
+}
+.intro-countdown-wrap {
+  margin: 20px auto 16px;
+  max-width: 380px;
+}
+.intro-progress-bar {
+  width: 100%;
+  height: 6px;
+  background: rgba(255, 255, 255, 0.12);
+  border-radius: 999px;
+  overflow: hidden;
+  margin-bottom: 8px;
+}
+.intro-progress-fill {
+  width: 0%;
+  height: 100%;
+  background: linear-gradient(90deg, #d4fb69, #59d2ff);
+  border-radius: 999px;
+  transition: width 0.08s linear;
+}
+.intro-countdown-text {
+  font-size: 13px;
+  font-weight: 700;
+  color: #adb8c6;
+  text-transform: uppercase;
+  letter-spacing: 0.8px;
+}
+.intro-skip-btn {
+  background: rgba(255, 255, 255, 0.06);
+  border: 1px solid rgba(255, 255, 255, 0.15);
+  color: #cad3df;
+  font-size: 12px;
+  padding: 8px 18px;
+  border-radius: 12px;
+  cursor: pointer;
+  margin-top: 10px;
+  transition: all 0.2s ease;
+}
+.intro-skip-btn:hover {
+  background: rgba(255, 255, 255, 0.12);
+  color: #fff;
+}
+
+/* Scoreboard Overlay */
+.stage-confetti-canvas {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+  z-index: 92;
+}
+.scoreboard-card {
+  z-index: 95;
+  border-color: rgba(255, 215, 0, 0.45);
+  box-shadow: 0 24px 60px rgba(0, 0, 0, 0.75), 0 0 40px rgba(255, 215, 0, 0.18);
+}
+.scoreboard-eyebrow {
+  display: inline-block;
+  font-size: 11px;
+  font-weight: 850;
+  letter-spacing: 2px;
+  color: #8c97a5;
+  margin-bottom: 4px;
+}
+.scoreboard-song-title {
+  font-size: 22px;
+  font-weight: 800;
+  color: #f1f4ed;
+  margin: 0 0 2px;
+}
+.scoreboard-singer-tag {
+  font-size: 14px;
+  color: var(--lime);
+  font-weight: 750;
+  margin: 0 0 16px;
+}
+.scoreboard-reaction-badge {
+  display: inline-block;
+  font-size: 13px;
+  font-weight: 900;
+  letter-spacing: 1px;
+  padding: 5px 14px;
+  border-radius: 8px;
+  margin-bottom: 8px;
+}
+.scoreboard-reaction-badge.tier-high {
+  background: linear-gradient(90deg, #ffe159, #ffb300);
+  color: #171408;
+}
+.scoreboard-reaction-badge.tier-medium {
+  background: linear-gradient(90deg, #59d2ff, #0088ff);
+  color: #08121a;
+}
+.scoreboard-reaction-badge.tier-low {
+  background: linear-gradient(90deg, #ff9478, #f05050);
+  color: #1a0808;
+}
+.scoreboard-reaction-title {
+  font-size: clamp(22px, 3.8vw, 32px);
+  font-weight: 900;
+  margin: 0 0 4px;
+  color: #ffffff;
+}
+.scoreboard-reaction-sub {
+  font-size: 13px;
+  color: #a1adbd;
+  margin: 0 0 18px;
+}
+.scoreboard-points-wrap {
+  background: rgba(10, 13, 18, 0.65);
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  border-radius: 16px;
+  padding: 14px 20px;
+  margin-bottom: 16px;
+}
+.scoreboard-points-label {
+  display: block;
+  font-size: 10px;
+  font-weight: 850;
+  letter-spacing: 1.5px;
+  color: #828e9e;
+  margin-bottom: 2px;
+}
+.scoreboard-points-odometer {
+  font-size: clamp(38px, 6vw, 64px);
+  font-weight: 950;
+  line-height: 1;
+  color: var(--lime);
+  font-variant-numeric: tabular-nums;
+  text-shadow: 0 0 24px rgba(212, 251, 105, 0.4);
+}
+.scoreboard-points-unit {
+  display: block;
+  font-size: 11px;
+  color: #798595;
+  margin-top: 2px;
+}
+.scoreboard-stars {
+  display: flex;
+  justify-content: center;
+  gap: 10px;
+  font-size: 28px;
+  margin-bottom: 22px;
+}
+.score-star-item {
+  color: rgba(255, 255, 255, 0.18);
+  transition: transform 0.3s cubic-bezier(0.16, 1, 0.3, 1), color 0.3s ease;
+}
+.score-star-item.lit {
+  color: #e5ecf5;
+  transform: scale(1.18);
+  text-shadow: 0 0 12px rgba(255, 255, 255, 0.6);
+}
+.score-star-item.lit.gold {
+  color: #ffd700;
+  text-shadow: 0 0 16px rgba(255, 215, 0, 0.85);
+}
+.scoreboard-next-btn {
+  background: var(--lime);
+  color: #111409;
+  font-weight: 800;
+  font-size: 15px;
+  padding: 12px 28px;
+  border-radius: 14px;
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  cursor: pointer;
+  box-shadow: 0 6px 20px rgba(212, 251, 105, 0.3);
+  transition: transform 0.2s ease, box-shadow 0.2s ease;
+}
+.scoreboard-next-btn:hover {
+  transform: translateY(-2px);
+  box-shadow: 0 10px 28px rgba(212, 251, 105, 0.45);
+}
+.scoreboard-timer-text {
+  font-size: 13px;
+  opacity: 0.8;
+  font-weight: 700;
+}
+@media (max-width: 600px) {
+  .stage-celebration-card {
+    padding: 24px 20px;
+    border-radius: 18px;
+  }
+}

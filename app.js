@@ -1605,7 +1605,7 @@ function pausePlayback() {
   syncUi();
 }
 
-function finishPlayback() {
+async function finishPlayback() {
   if (!current) return;
   if (manualSyncState?.mode === 'silence' && manualSilenceStartMs !== null) void markManualSilenceToEnd();
   playbackBase = current.buffers?.Inst?.duration || 0;
@@ -1615,6 +1615,23 @@ function finishPlayback() {
   stopActiveSources();
   setPlayBusy(false);
   syncUi();
+
+  if (!manualSyncState && typeof showStageScoreboard === 'function') {
+    const finishedSong = current;
+    const finishedSinger = currentSinger;
+    const nextId = nextPlaybackSong();
+    const nextSongObj = nextId ? songs.find(s => s.id === nextId) : null;
+    await showStageScoreboard({
+      song: finishedSong,
+      singer: finishedSinger,
+      nextId,
+      nextSong: nextSongObj
+    });
+    if (nextId) { void playSong(nextId); return; }
+    if (presentationDevice === 'tv') window.dispatchEvent(new Event('voxstage-tv-song-ended'));
+    return;
+  }
+
   const nextId = !manualSyncState && nextPlaybackSong();
   if (nextId) { void playSong(nextId); return; }
   if (presentationDevice==='tv' && !manualSyncState) window.dispatchEvent(new Event('voxstage-tv-song-ended'));
@@ -2618,6 +2635,10 @@ playSong = async function (id, optionalSinger = null) {
     updateManualSilenceControls();
     calculateWaveform(current.buffers.Inst);
     playbackBase = 0;
+    if (typeof showStageIntroSplash === 'function' && !manualSyncState) {
+      await showStageIntroSplash(current, currentSinger);
+    }
+    if (current?.id !== song.id) return;
     startAudioSources(0);
   } catch (error) {
     console.error('Falha ao preparar o motor de áudio', error);

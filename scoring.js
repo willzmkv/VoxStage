@@ -324,7 +324,7 @@
         try { localStorage.setItem('voxstage-score-history', JSON.stringify(history)); } catch {}
         renderResult(result); renderHistory();
         host.toast(`Pontuação${result.partial ? ' parcial' : ''}: ${result.points.toLocaleString('pt-BR')} · ${result.hitNotes}/${result.totalNotes} notas`);
-        if (reason === 'finish') showDialog();
+        if (reason === 'finish' && !byId('display')?.classList.contains('show')) showDialog();
       } else { status('Menos de 2 segundos avaliados. Cante um trecho maior para obter uma pontuação.'); }
     } else if (reason === 'cancel') status('Preparação cancelada.');
   }
