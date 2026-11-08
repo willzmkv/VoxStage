@@ -1616,7 +1616,11 @@ async function finishPlayback() {
   setPlayBusy(false);
   syncUi();
 
-  if (!manualSyncState && typeof showStageScoreboard === 'function') {
+  const scoredResult = window.lastScoredPerformance;
+  const isScored = Boolean(scoredResult && (Date.now() - (scoredResult.endedAt || 0) < 4000));
+  window.lastScoredPerformance = null;
+
+  if (!manualSyncState && isScored && typeof showStageScoreboard === 'function') {
     const finishedSong = current;
     const finishedSinger = currentSinger;
     const nextId = nextPlaybackSong();
@@ -1624,6 +1628,7 @@ async function finishPlayback() {
     await showStageScoreboard({
       song: finishedSong,
       singer: finishedSinger,
+      scoreData: scoredResult,
       nextId,
       nextSong: nextSongObj
     });
@@ -1631,6 +1636,15 @@ async function finishPlayback() {
     if (presentationDevice === 'tv') window.dispatchEvent(new Event('voxstage-tv-song-ended'));
     return;
   }
+
+  // If not scored, clear lastScore so mobile also displays nothing
+  try {
+    void api('/api/remote/state', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ lastScore: null })
+    });
+  } catch {}
 
   const nextId = !manualSyncState && nextPlaybackSong();
   if (nextId) { void playSong(nextId); return; }
@@ -2578,6 +2592,7 @@ async function useLyricCandidate(matchOrIndex, context = lyricsDialogContext) {
 playSong = async function (id, optionalSinger = null) {
   const song = songs.find(item => item.id === id); if (!song) return;
   stopSong();
+  window.lastScoredPerformance = null;
   const queueIdx = remoteSongQueue.findIndex(item => (typeof item === 'object' ? item.id : item) === id);
   if (queueIdx >= 0) {
     const item = remoteSongQueue.splice(queueIdx, 1)[0];

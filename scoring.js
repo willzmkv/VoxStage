@@ -320,7 +320,9 @@
     if (wasArmed && score && !['reset','unload','error'].includes(reason)) {
       const result = {...score.result(), title:songTitle, endedAt:Date.now(), partial:reason !== 'finish', tolerance:settings.tolerance, acceptOctave:settings.acceptOctave, referenceMode:reference?.mode || settings.reference};
       if (result.seconds >= 2) {
-        lastResult = result; history.unshift(result); history = history.slice(0,20);
+        lastResult = result;
+        window.lastScoredPerformance = result;
+        history.unshift(result); history = history.slice(0,20);
         try { localStorage.setItem('voxstage-score-history', JSON.stringify(history)); } catch {}
         renderResult(result); renderHistory();
         host.toast(`Pontuação${result.partial ? ' parcial' : ''}: ${result.points.toLocaleString('pt-BR')} · ${result.hitNotes}/${result.totalNotes} notas`);

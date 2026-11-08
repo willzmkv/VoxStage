@@ -486,7 +486,12 @@
     return board;
   }
 
-  window.showStageScoreboard = function ({ song, singer = 'Convidado', nextId = null, nextSong = null }) {
+  window.showStageScoreboard = function ({ song, singer = 'Convidado', scoreData = null, nextId = null, nextSong = null }) {
+    // ONLY show the scoreboard if there was a real scored performance!
+    if (!scoreData || typeof scoreData.points !== 'number') {
+      return Promise.resolve();
+    }
+
     const stage = document.getElementById('display');
     if (!stage) return Promise.resolve();
 
@@ -501,35 +506,17 @@
     document.getElementById('scoreboardPointsLabel').textContent = en() ? 'SCORE' : 'PONTUAÇÃO';
     document.getElementById('scoreboardPointsUnit').textContent = en() ? 'points' : 'pontos';
 
-    // Retrieve score data from VoxStageScoring or calculate performance
-    let scoreData = null;
-    try {
-      const snap = window.VoxStageScoring?.snapshot?.();
-      scoreData = snap?.lastResult || snap?.result;
-    } catch {}
+    const points = Math.max(0, Math.round(scoreData.points || 0));
+    const accuracy = Math.max(0, Math.min(100, Number(scoreData.accuracy || 0)));
+    const starCount = Math.max(0, Math.min(5, Math.round(scoreData.stars || (accuracy >= 55 ? 5 : accuracy >= 40 ? 4 : accuracy >= 25 ? 3 : accuracy >= 12 ? 2 : accuracy > 0 ? 1 : 0))));
+    const hitNotes = scoreData.hitNotes || 0;
+    const totalNotes = scoreData.totalNotes || 0;
 
-    let points = 0;
-    let accuracy = 0;
-    let starCount = 0;
-
-    if (scoreData && (scoreData.points || scoreData.totalNotes > 0)) {
-      points = Math.round(scoreData.points || 0);
-      accuracy = Number(scoreData.accuracy || 0);
-      starCount = Math.max(1, Math.min(5, Math.round(scoreData.stars || (accuracy / 20))));
-    } else {
-      // Casual / fun session performance score
-      const duration = song?.buffers?.Inst?.duration || 180;
-      const basePoints = 72000 + Math.floor(Math.random() * 21000);
-      points = basePoints;
-      accuracy = Math.round((points / 100000) * 100);
-      starCount = accuracy >= 85 ? 5 : accuracy >= 70 ? 4 : 3;
-    }
-
-    // Determine Performance Tier: High, Medium, or Low
+    // Determine Performance Tier based on real pitch scoring
     let tier = 'high'; // 'high' | 'medium' | 'low'
-    if (accuracy >= 75 || points >= 68000) {
+    if (accuracy >= 55 || points >= 50000 || scoreData.gold) {
       tier = 'high';
-    } else if (accuracy >= 45 || points >= 35000) {
+    } else if (accuracy >= 25 || points >= 20000 || starCount >= 2) {
       tier = 'medium';
     } else {
       tier = 'low';
@@ -548,20 +535,20 @@
       badgeEl.className = 'scoreboard-reaction-badge tier-high';
       badgeEl.textContent = en() ? '🌟 PHENOMENAL!' : '🌟 FENÔMENO NO PALCO!';
       titleEl.textContent = en() ? 'LEGENDARY SHOWMAN!' : 'SHOWMAN! HISTÓRICO!';
-      subEl.textContent = en() ? 'Incredible pitch and stage energy! Standing ovation!' : 'Afinadíssimo! A plateia inteira cantou junto e aplaudiu de pé!';
+      subEl.textContent = en() ? `${hitNotes}/${totalNotes} notes hit (${accuracy.toFixed(1)}%)! Standing ovation!` : `${hitNotes}/${totalNotes} notas acertadas (${accuracy.toFixed(1)}%)! A plateia aplaude de pé!`;
       playStageSfx('cheer-huge');
       launchConfetti(document.getElementById('stageConfettiCanvas'), 5000);
     } else if (tier === 'medium') {
       badgeEl.className = 'scoreboard-reaction-badge tier-medium';
       badgeEl.textContent = en() ? '👏 GREAT JOB!' : '👏 MANDOU MUITO BEM!';
       titleEl.textContent = en() ? 'WONDERFUL PERFORMANCE!' : 'GRANDE APRESENTAÇÃO!';
-      subEl.textContent = en() ? 'The crowd loved your voice! Keep the energy going!' : 'O público adorou seu show! Ganhou a galera com muito estilo!';
+      subEl.textContent = en() ? `${hitNotes}/${totalNotes} notes hit (${accuracy.toFixed(1)}%)! Great melody!` : `${hitNotes}/${totalNotes} notas acertadas (${accuracy.toFixed(1)}%)! Bela melodia vocal!`;
       playStageSfx('applause-medium');
     } else {
       badgeEl.className = 'scoreboard-reaction-badge tier-low';
       badgeEl.textContent = en() ? '😅 NICE TRY!' : '😅 VALEU A TENTATIVA!';
       titleEl.textContent = en() ? 'COURAGE IS EVERYTHING!' : 'O QUE VALE É A CORAGEM!';
-      subEl.textContent = en() ? 'Singing with your heart is what counts! Sing again!' : 'Cantar com o coração é o segredo! Na próxima você arrebenta!';
+      subEl.textContent = en() ? `${hitNotes}/${totalNotes} notes hit (${accuracy.toFixed(1)}%). Try again next time!` : `${hitNotes}/${totalNotes} notas acertadas (${accuracy.toFixed(1)}%). O importante é se divertir!`;
       playStageSfx('boo-funny');
     }
 
