@@ -36,7 +36,7 @@ object VoxStageMicrophone {
     pending=null
     if(granted)capture(id) else emit(id,"error",JSONObject().put("message","Permissão de microfone negada. Libere-a nas configurações do Android."))
   }
-  private fun start(id: String) {
+  @Synchronized private fun start(id: String) {
     val host=activity ?: return
     stop()
     if(host.checkSelfPermission(Manifest.permission.RECORD_AUDIO)!=PackageManager.PERMISSION_GRANTED) {
@@ -75,7 +75,14 @@ object VoxStageMicrophone {
     },"voxstage-microphone").start()
   }
   @Synchronized fun stop() { generation.incrementAndGet();pending=null;try { recorder?.stop() } catch(_:Exception) {} }
-  fun background() { if(recorder!=null){webView?.evaluateJavascript("window.dispatchEvent(new Event('voxstage-microphone-background'))",null);stop()} }
+  @Synchronized fun background() {
+    val hadPending = pending != null
+    val hadRecorder = recorder != null
+    if (hadRecorder) {
+      webView?.evaluateJavascript("window.dispatchEvent(new Event('voxstage-microphone-background'))", null)
+    }
+    if (hadRecorder || hadPending) stop()
+  }
   fun detach() { stop();activity=null;webView=null }
   private class Bridge {
     @JavascriptInterface fun start(id: String) { if(id.matches(Regex("[a-zA-Z0-9-]{1,80}")))VoxStageMicrophone.start(id) }

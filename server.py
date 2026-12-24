@@ -802,6 +802,37 @@ def _job_stage(jobs, lock, job_id):
         return jobs.get(job_id, {}).get("stage")
 
 
+def _prune_jobs(jobs, max_entries=64, ttl_seconds=1800):
+    """Caller holds the corresponding lock. Evict old finished entries so memory stays bounded."""
+    now = time.time()
+    terminal = {"done", "error", "missing", "approved", "rejected"}
+    for key in [k for k, v in jobs.items() if v.get("stage", v.get("status")) in terminal and now - float(v.get("created", 0)) > ttl_seconds]:
+        jobs.pop(key, None)
+    if len(jobs) >= max_entries:
+        finished = sorted(
+            ((float(v.get("created", 0)), k) for k, v in jobs.items() if v.get("stage", v.get("status")) in terminal),
+        )
+        for _, key in finished[: max(1, len(jobs) - max_entries + 1)]:
+            jobs.pop(key, None)
+
+
+def _cleanup_stale_temp_files():
+    """Remove leftover partial uploads and abandoned incoming transfer dirs on startup."""
+    now = time.time()
+    try:
+        for entry in REMOTE_INCOMING.iterdir():
+            if entry.is_dir() and now - entry.stat().st_mtime > 3600:
+                shutil.rmtree(entry, ignore_errors=True)
+    except OSError:
+        pass
+    try:
+        for part in MEDIA.glob("*.part"):
+            if part.is_file() and now - part.stat().st_mtime > 3600:
+                part.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
 def read_library():
     try:
         raw = LIBRARY.read_text(encoding="utf-8-sig")
@@ -1707,6 +1738,7 @@ class Handler(SimpleHTTPRequestHandler):
                         if sum(item.get("status") == "pending" for item in remote_requests.values()) >= 40:
                             raise ValueError("O host está com muitos pedidos pendentes.")
                 with remote_requests_lock:
+                    _prune_jobs(remote_requests, max_entries=100, ttl_seconds=3600)
                     request_id = str(uuid4())
                     item = {"id": request_id, "songId": song.get("id") if song else None, "title": title, "artist": artist, "singerName": singer_name, "status": "approved" if song else "pending", "created": time.time()}
                     remote_requests[request_id] = item
@@ -1749,6 +1781,8 @@ class Handler(SimpleHTTPRequestHandler):
                     result = dict(item)
                 if decision == "approve" and result.get("songId"):
                     with remote_commands_lock:
+                        if len(remote_commands) >= 50:
+                            remote_commands.pop(0)
                         remote_commands.append({"action": "queue", "songId": result["songId"], "singerName": result.get("singerName") or "Convidado", "created": time.time()})
                 return self.send_json(result)
             except (ValueError, json.JSONDecodeError) as error:
@@ -1771,6 +1805,7 @@ class Handler(SimpleHTTPRequestHandler):
 
                 job_id = str(uuid4())
                 with align_jobs_lock:
+                    _prune_jobs(align_jobs, max_entries=32, ttl_seconds=900)
                     align_jobs[job_id] = {
                         "id": job_id,
                         "songId": song_id,
@@ -1804,7 +1839,8 @@ class Handler(SimpleHTTPRequestHandler):
                         return self.send_json({"error": "Cole um link direto de vídeo do YouTube."}, 400)
                     job_id = str(uuid4())
                     with video_download_jobs_lock:
-                        video_download_jobs[job_id] = {"stage": "starting", "message": "Preparando o download…", "progress": 0, "indeterminate": True}
+                        _prune_jobs(video_download_jobs, max_entries=64, ttl_seconds=1800)
+                        video_download_jobs[job_id] = {"stage": "starting", "message": "Preparando o download…", "progress": 0, "indeterminate": True, "created": time.time()}
                     threading.Thread(target=youtube_video_download_worker, args=(job_id, video_url), daemon=True).start()
                     return self.send_json({"id": job_id, "stage": "starting"}, 202)
                 if parsed_path == "/api/mvsep/config":
@@ -1840,8 +1876,9 @@ class Handler(SimpleHTTPRequestHandler):
                         active = next((dict(job, id=identifier) for identifier, job in youtube_jobs.items() if job.get("songId") == song_id and job.get("stage") not in {"done", "error", "missing"}), None)
                         if active:
                             return self.send_json(active, 202)
+                        _prune_jobs(youtube_jobs, max_entries=64, ttl_seconds=1800)
                         job_id = str(uuid4())
-                        youtube_jobs[job_id] = {"id": job_id, "songId": song_id, "stage": "starting", "message": "Preparando a música salva…", "progress": 1, "title": song.get("title"), "artist": song.get("artist")}
+                        youtube_jobs[job_id] = {"id": job_id, "songId": song_id, "stage": "starting", "message": "Preparando a música salva…", "progress": 1, "title": song.get("title"), "artist": song.get("artist"), "created": time.time()}
                     threading.Thread(target=youtube_mvsep_worker, args=(job_id, "", model["id"], model_options, song_id), daemon=True).start()
                     return self.send_json({"id": job_id, "stage": "starting"}, 202)
                 video_url = (request.get("url") or "").strip()
@@ -1853,7 +1890,8 @@ class Handler(SimpleHTTPRequestHandler):
                     return self.send_json({"error": str(error)}, 400)
                 job_id = str(uuid4())
                 with youtube_jobs_lock:
-                    youtube_jobs[job_id] = {"stage": "starting", "message": f"Preparando o download local · {model['name']}…"}
+                    _prune_jobs(youtube_jobs, max_entries=64, ttl_seconds=1800)
+                    youtube_jobs[job_id] = {"stage": "starting", "message": f"Preparando o download local · {model['name']}…", "created": time.time()}
                 threading.Thread(target=youtube_mvsep_worker, args=(job_id, video_url, model["id"], model_options), daemon=True).start()
                 return self.send_json({"id": job_id, "stage": "starting"}, 202)
             except (ValueError, json.JSONDecodeError) as error:
@@ -2047,6 +2085,7 @@ if __name__ == "__main__":
     except ValueError:
         port = 8000
     address = (host, port)
+    _cleanup_stale_temp_files()
     lan_url = f"http://{get_lan_ipv4()}:{port}/remote" if host in {"0.0.0.0", ""} else ""
     print(f"VoxStage em http://localhost:{port}" + (f" (celular na mesma rede: {lan_url})" if lan_url else ""), flush=True)
     httpsd = start_https_server_thread(host, 8443)

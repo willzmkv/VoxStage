@@ -13,10 +13,27 @@ object YtDlpBridge {
   @Volatile private var initialized = false
   @JvmStatic fun attachContext(context: Context) { appContext = context.applicationContext }
   @JvmStatic fun notifyJob(payload: String): String {
-    val job = JSONObject(payload)
-    val finished = job.optString("stage") in listOf("done", "error", "missing")
-    VoxStageMediaControls.updateJobNotification(job.optString("title"), job.optString("message"), finished)
+    try {
+      val job = JSONObject(payload)
+      val finished = job.optString("stage") in listOf("done", "error", "missing")
+      VoxStageMediaControls.updateJobNotification(job.optString("title"), job.optString("message"), finished)
+    } catch (_: Exception) {}
     return "{}"
+  }
+  private fun copyAssetAtomically(context: Context, assetName: String, destination: File) {
+    val temp = File(destination.parentFile, ".${destination.name}.tmp")
+    context.assets.open(assetName).use { source ->
+      temp.outputStream().use { source.copyTo(it) }
+    }
+    if (!temp.renameTo(destination)) {
+      destination.delete()
+      check(temp.renameTo(destination)) { "Não consegui atualizar $assetName." }
+    }
+  }
+  private fun ensureSysPath(pythonPath: com.chaquo.python.PyObject, entry: String) {
+    if (!pythonPath.callAttr("__contains__", entry).toBoolean()) {
+      pythonPath.callAttr("insert", 0, entry)
+    }
   }
   @Synchronized private fun ensureInitialized() {
     if (initialized) return
@@ -25,22 +42,15 @@ object YtDlpBridge {
     val directory = File(context.filesDir, "voxstage-python")
     check(directory.isDirectory || directory.mkdirs()) { "Não consegui preparar o motor de downloads." }
     val ytDlpBundle = File(directory, "yt-dlp-runtime.zip")
-    // Replace on upgrade as the archive also contains the challenge solver.
-    context.assets.open(ytDlpBundle.name).use { source ->
-      ytDlpBundle.outputStream().use { source.copyTo(it) }
-    }
-    context.assets.open("voxstage_youtube.py").use { source ->
-      File(directory, "voxstage_youtube.py").outputStream().use { source.copyTo(it) }
-    }
-    context.assets.open("youtube_support.py").use { source ->
-      File(directory, "youtube_support.py").outputStream().use { source.copyTo(it) }
-    }
-    context.assets.open("cover_art.py").use { source ->
-      File(directory, "cover_art.py").outputStream().use { source.copyTo(it) }
-    }
-    val pythonPath = Python.getInstance().getModule("sys").get("path")!!
-    pythonPath.callAttr("insert", 0, directory.absolutePath)
-    pythonPath.callAttr("insert", 0, ytDlpBundle.absolutePath)
+    // Replace atomically on upgrade as the archive also contains the challenge solver.
+    copyAssetAtomically(context, ytDlpBundle.name, ytDlpBundle)
+    copyAssetAtomically(context, "voxstage_youtube.py", File(directory, "voxstage_youtube.py"))
+    copyAssetAtomically(context, "youtube_support.py", File(directory, "youtube_support.py"))
+    copyAssetAtomically(context, "cover_art.py", File(directory, "cover_art.py"))
+    copyAssetAtomically(context, "library_archive.py", File(directory, "library_archive.py"))
+    val pythonPath = Python.getInstance().getModule("sys").get("path") ?: error("sys.path indisponível.")
+    ensureSysPath(pythonPath, directory.absolutePath)
+    ensureSysPath(pythonPath, ytDlpBundle.absolutePath)
     Python.getInstance().getModule("voxstage_youtube").callAttr(
       "configure_runtime", File(context.applicationInfo.nativeLibraryDir, "libvoxstage_qjs.so").absolutePath)
     initialized = true
@@ -56,13 +66,7 @@ object YtDlpBridge {
     else if (action == "save-status") VoxStageArchiveDocuments.status(JSONObject(payload).optString("token"))
     else {
       ensureInitialized()
-      val context = appContext ?: error("A biblioteca ainda não foi iniciada.")
-      val directory = File(context.filesDir, "voxstage-python")
-      check(directory.isDirectory || directory.mkdirs())
-      context.assets.open("library_archive.py").use { input -> File(directory, "library_archive.py").outputStream().use { input.copyTo(it) } }
-      val runtime = Python.getInstance()
-      runtime.getModule("sys").get("path")!!.callAttr("insert", 0, directory.absolutePath)
-      runtime.getModule("library_archive").callAttr("bridge_json", action, payload).toString()
+      Python.getInstance().getModule("library_archive").callAttr("bridge_json", action, payload).toString()
     }
   } catch (error: Exception) {
     JSONObject().put("error", error.message ?: "Não consegui processar o pacote.").toString()

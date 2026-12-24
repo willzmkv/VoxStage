@@ -16,12 +16,24 @@ def is_youtube_block(error):
 class YoutubeAccess:
     def __init__(self):
         self.lock = threading.Lock()
+        self._key_locks = {}
         self.cache = {}
         self.next_request = 0
         self.blocked_until = 0
 
-    def run(self, key, callback, ttl=0):
-        # A download and a metadata request must not compete for the same session.
+    def _get_key_lock(self, key):
+        with self.lock:
+            lock = self._key_locks.get(key)
+            if lock is None:
+                if len(self._key_locks) > 128:
+                    for stale_key in [k for k, lk in self._key_locks.items() if not lk.locked()]:
+                        self._key_locks.pop(stale_key, None)
+                lock = threading.Lock()
+                self._key_locks[key] = lock
+            return lock
+
+    def _execute(self, key, callback, ttl):
+        wait_seconds = 0
         with self.lock:
             now = time.monotonic()
             cached = self.cache.get(key) if ttl else None
@@ -30,20 +42,38 @@ class YoutubeAccess:
             if now < self.blocked_until:
                 remaining = max(1, math.ceil(self.blocked_until - now))
                 raise ValueError(f'O YouTube bloqueou temporariamente as consultas. Aguarde {remaining} segundos antes de tentar novamente; se continuar, tente outra rede ou importe o áudio e use Separar com MVSEP.')
-            time.sleep(max(0, self.next_request - now))
-            try:
-                result = callback()
-            except Exception as error:
-                if is_youtube_block(error):
-                    self.blocked_until = time.monotonic() + 60
-                raise
-            finally:
-                self.next_request = time.monotonic() + 2
-            if ttl:
+            if now < self.next_request:
+                wait_seconds = self.next_request - now
+                self.next_request += 2
+            else:
+                self.next_request = now + 2
+        if wait_seconds > 0:
+            time.sleep(wait_seconds)
+        try:
+            result = callback()
+        except Exception as error:
+            if is_youtube_block(error):
+                with self.lock:
+                    self.blocked_until = max(self.blocked_until, time.monotonic() + 60)
+            raise
+        if ttl:
+            with self.lock:
                 self.cache[key] = (time.monotonic() + ttl, copy.deepcopy(result))
                 if len(self.cache) > 128:
-                    del self.cache[next(iter(self.cache))]
-            return result
+                    expired = [k for k, (expires, _) in self.cache.items() if time.monotonic() >= expires]
+                    for k in expired:
+                        self.cache.pop(k, None)
+                    if len(self.cache) > 128:
+                        del self.cache[next(iter(self.cache))]
+        return result
+
+    def run(self, key, callback, ttl=0):
+        # Single-flight per cache key so identical searches run once,
+        # while multi-GB downloads (ttl=0) never block unrelated searches/metadata.
+        if ttl and key is not None:
+            with self._get_key_lock(key):
+                return self._execute(key, callback, ttl)
+        return self._execute(key, callback, ttl)
 
 
 youtube_access = YoutubeAccess()

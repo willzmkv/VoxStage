@@ -526,6 +526,7 @@
   }
   setInterval(pollPhone,80);
   setInterval(() => {
+    if (!armed && !preparing && !dialog.open) return;
     const state = updateCapture();
     if (armed && state.song?.id !== songId) stopScoring('stop');
     if (armed && state.manualSync) status('Pontuação suspensa durante a sincronização de letras.');

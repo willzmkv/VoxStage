@@ -19,10 +19,10 @@ class MainActivity : TauriActivity() {
     super.onCreate(savedInstanceState)
     if (VoxStageMediaControls.isTelevision(this)) {
       requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+      onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
+        override fun handleOnBackPressed() { VoxStageMediaControls.tvKey("Back") }
+      })
     }
-    onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
-      override fun handleOnBackPressed() { VoxStageMediaControls.tvKey("Back") }
-    })
     YtDlpBridge.attachContext(applicationContext)
     VoxStageArchiveDocuments.attach(this)
     if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {

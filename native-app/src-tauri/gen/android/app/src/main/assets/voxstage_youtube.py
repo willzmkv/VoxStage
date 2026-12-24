@@ -36,8 +36,8 @@ def _metadata(url):
 
 def _options():
     options = dict(quiet=True, no_warnings=True, noprogress=True, socket_timeout=20,
-                retries=2, extractor_retries=2, fragment_retries=2, proxy="",
-                cachedir=False, noplaylist=True)
+                   retries=2, fragment_retries=2, proxy="",
+                   cachedir=False, noplaylist=True)
     options.update(youtube_request_options())
     if _runtime:
         options['js_runtimes'] = {'quickjs': {'path': _runtime}}
@@ -132,7 +132,9 @@ def download_json(url, directory, kind="audio"):
             "best[ext=mp4][height<=720]/best[height<=720]/bestvideo[ext=mp4][height<=720]")
         attempt_dir = job / '0'
         attempt_dir.mkdir()
+        max_bytes = 512 * 1024 * 1024 if kind == "audio" else 2 * 1024 * 1024 * 1024
         opts = dict(_options(), format=formats,
+                    max_filesize=max_bytes,
                     outtmpl=str(attempt_dir / 'media.%(ext)s'),
                     writethumbnail=False, writeinfojson=False)
         def extract():

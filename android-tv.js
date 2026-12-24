@@ -153,9 +153,17 @@ if (presentationDevice==='tv') (() => {
   }
   window.voxstageTvKey = handleKey;
   document.addEventListener('keydown', event => { if (handleKey(event.key)) { event.preventDefault(); event.stopImmediatePropagation(); } }, true);
-  // Keep focus inside a popup and recover it after library rendering.
+  // Keep focus inside a popup and recover it after library rendering (ignore high-frequency lyric spans).
   let scheduled = false;
-  new MutationObserver(() => { if (!scheduled) { scheduled = true; requestAnimationFrame(() => { scheduled = false; ensureFocus(); }); } })
-    .observe(document.body,{subtree:true,childList:true,attributes:true,attributeFilter:['class','hidden']});
+  const isLyricTickMutation = mutation => {
+    const target = mutation.target;
+    if (!(target instanceof Element)) return false;
+    return Boolean(target.closest('.lyrics, .lyric-current-line, .lyric-backing-line, .lyric-parallel-phrase, #stageNextUpTicker, #scoreOverlay'));
+  };
+  new MutationObserver(mutations => {
+    if (scheduled || mutations.every(isLyricTickMutation)) return;
+    scheduled = true;
+    requestAnimationFrame(() => { scheduled = false; ensureFocus(); });
+  }).observe(document.body,{subtree:true,childList:true,attributes:true,attributeFilter:['class','hidden']});
   ensureFocus();
 })();

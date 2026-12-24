@@ -52,6 +52,14 @@ object VoxStageMediaControls {
 
   fun detach(host: MainActivity) {
     if (activity !== host) return
+    try {
+      session?.isActive = false
+      session?.release()
+    } catch (_: Exception) {}
+    session = null
+    try {
+      (host.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager).cancel(NOTIFICATION_ID)
+    } catch (_: Exception) {}
     webView = null
     activity = null
   }
@@ -66,7 +74,10 @@ object VoxStageMediaControls {
       },
     )
     session = MediaSession(context, "VoxStage").apply {
-      setFlags(MediaSession.FLAG_HANDLES_MEDIA_BUTTONS or MediaSession.FLAG_HANDLES_TRANSPORT_CONTROLS)
+      if (Build.VERSION.SDK_INT < 26) {
+        @Suppress("DEPRECATION")
+        setFlags(MediaSession.FLAG_HANDLES_MEDIA_BUTTONS or MediaSession.FLAG_HANDLES_TRANSPORT_CONTROLS)
+      }
       setCallback(object : MediaSession.Callback() {
         override fun onPlay() = dispatch("play")
         override fun onPause() = dispatch("pause")
@@ -162,7 +173,13 @@ object VoxStageMediaControls {
         else if (Build.VERSION.SDK_INT >= 26) host.startForegroundService(intent) else host.startService(intent)
         lastJobNotification = fingerprint
       } catch (_: IllegalStateException) {
-        // Android may reject starting a service once the activity is backgrounded.
+        if (finished) {
+          try {
+            host.stopService(Intent(host, MvsepProcessingService::class.java))
+            (host.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager).cancel(JOB_NOTIFICATION_ID)
+            lastJobNotification = fingerprint
+          } catch (_: Exception) {}
+        }
       } catch (_: SecurityException) {
         // Keep the job available in the app if notifications are restricted.
       }
@@ -210,7 +227,22 @@ class MvsepProcessingService : android.app.Service() {
     private const val NOTIFICATION_ID = 4202
   }
 
+  private var foregroundStarted = false
+
   override fun onBind(intent: Intent?): android.os.IBinder? = null
+
+  override fun onTimeout(startId: Int, fgsType: Int) {
+    if (foregroundStarted) {
+      try { stopForeground(STOP_FOREGROUND_REMOVE) } catch (_: Exception) {}
+      foregroundStarted = false
+    }
+    stopSelf(startId)
+  }
+
+  override fun onDestroy() {
+    foregroundStarted = false
+    super.onDestroy()
+  }
 
   override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
     val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
@@ -233,10 +265,16 @@ class MvsepProcessingService : android.app.Service() {
       .setVisibility(Notification.VISIBILITY_PRIVATE).setOngoing(!finished).setAutoCancel(finished)
       .setOnlyAlertOnce(true).build()
     if (finished) {
-      stopForeground(STOP_FOREGROUND_REMOVE)
+      if (foregroundStarted) {
+        stopForeground(STOP_FOREGROUND_REMOVE)
+        foregroundStarted = false
+      }
       manager.notify(NOTIFICATION_ID, notification)
       stopSelf(startId)
-    } else startForeground(NOTIFICATION_ID, notification)
+    } else {
+      startForeground(NOTIFICATION_ID, notification)
+      foregroundStarted = true
+    }
     return START_NOT_STICKY
   }
 }
