@@ -16,13 +16,20 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
+axum = { version = "0.8", features = ["ws", "json", "tokio", "http1", "query"] }
+base64 = "0.22"
+futures-util = "0.3"
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "json", "stream", "multipart", "blocking"] }
-tokio = { version = "1", features = ["time"] }
+subtle = "2.6"
+tokio = { version = "1", features = ["time", "net", "fs", "io-util", "sync", "rt-multi-thread", "macros"] }
 rustls = "0.23"
 webpki-roots = "1"
 serde_json = "1"
 uuid = { version = "1", features = ["v4"] }
 tauri = { version = "2", features = ["protocol-asset"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Cryptography"] }
 
 [target.'cfg(target_os = "android")'.dependencies]
 jni = "0.21.1"

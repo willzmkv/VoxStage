@@ -16,7 +16,10 @@ use std::{
 };
 use serde_json::{json, Value};
 use tauri::{AppHandle, Emitter, Manager};
+mod remote_server;
+mod secrets;
 mod tv_host;
+#[cfg(mobile)]
 use tv_host::mobile_tv_host_api;
 mod phone_microphone;
 
