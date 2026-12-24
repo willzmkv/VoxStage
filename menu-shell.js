@@ -93,7 +93,7 @@
       if($('display').classList.contains('show'))$('closeDisplay').click();
       showConnectionPage();
     };
-    closeRemotePanel=function(){if(connectionActive){showLibrary(favoriteOnly);return;}oldCloseRemote();};
+    closeRemotePanel=function(){window.cancelTvAutoConnect?.();if(connectionActive){showLibrary(favoriteOnly);return;}oldCloseRemote();};
     $('remotePanelClose').onclick=()=>closeRemotePanel();
     window.VoxStageScoreHost.connectPhone=()=>showRemotePanel();
   }

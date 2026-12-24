@@ -1621,8 +1621,11 @@ function startAudioSources(offset = playbackBase) {
   if (presentationDevice==='tv' && !manualSyncState) window.dispatchEvent(new Event('voxstage-tv-song-started'));
 }
 
+let introPauseToken = 0;
 function pausePlayback() {
   if (!current) return;
+  introPauseToken++;
+  if (typeof cancelStageIntroSplash === 'function') cancelStageIntroSplash();
   playbackBase = playbackPosition();
   playing = false;
   window.dispatchEvent(new CustomEvent('voxstage-score-playback', {detail:{type:'pause'}}));
@@ -1668,13 +1671,15 @@ async function finishPlayback() {
   }
 
   // If not scored, clear lastScore so mobile also displays nothing
-  try {
-    void api('/api/remote/state', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ lastScore: null })
-    });
-  } catch {}
+  if (!mobileNative || androidTv) {
+    try {
+      void api('/api/remote/state', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ lastScore: null })
+      }).catch(() => {});
+    } catch {}
+  }
 
   const nextEntry = !manualSyncState ? peekNextQueuedEntry() : null;
   const nextId = !manualSyncState ? (nextEntry ? nextEntry.id : (followingLibrarySongs()[0]?.id || null)) : null;
@@ -1715,6 +1720,8 @@ async function enqueueRemoteSong(songId, singerName = 'Convidado') {
 
 stopSong = function () {
   playGeneration++;
+  introPauseToken++;
+  if (typeof cancelStageIntroSplash === 'function') cancelStageIntroSplash();
   window.dispatchEvent(new CustomEvent('voxstage-score-playback', {detail:{type:'stop'}}));
   if (typeof manualSyncState !== 'undefined' && manualSyncState) {manualSyncReturn=null;$('closeManualSync').click();}
   stopPlaybackUiLoop();
@@ -2699,10 +2706,12 @@ playSong = async function (id, optionalSinger = null) {
     updateManualSilenceControls();
     calculateWaveform(current.buffers.Inst);
     playbackBase = 0;
-    if (typeof showStageIntroSplash === 'function' && !manualSyncState) {
+    const myIntroPause = introPauseToken;
+    if (typeof showStageIntroSplash === 'function' && !manualSyncState && currentSinger && currentSinger !== 'Palco') {
       await showStageIntroSplash(current, currentSinger);
     }
     if (myGen !== playGeneration || current?.id !== song.id) return;
+    if (myIntroPause !== introPauseToken) { setPlayBusy(false); syncUi(); return; }
     startAudioSources(0);
   } catch (error) {
     console.error('Falha ao preparar o motor de áudio', error);
@@ -5626,8 +5635,12 @@ if (!mobileNative) {
       }
     }
   });
+  let wasDisplayShown = display.classList.contains('show');
   new MutationObserver(() => {
-    if (!display.classList.contains('show')) { clearTimeout(stageIdleTimer); setStageControlsHidden(false); }
+    const shown = display.classList.contains('show');
+    if (shown === wasDisplayShown) return;
+    wasDisplayShown = shown;
+    if (!shown) { clearTimeout(stageIdleTimer); setStageControlsHidden(false); }
     else scheduleStageIdle();
   }).observe(display, {attributes:true,attributeFilter:['class']});
 }

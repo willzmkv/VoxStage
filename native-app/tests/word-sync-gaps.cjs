@@ -159,12 +159,12 @@ async function main(){
     assert.deepEqual(song.lyricVoices.parallel[0].activeWordIndices,[2,3]);
     assert.equal(song.lyricVoices.parallel[0].text,'look through my eyes');
     await page.evaluate(()=>{updateLyrics(1.5);});assert.equal(await page.locator('#lyricParallelWordMarker i').isVisible(),false,'The prefix gets no Voice 2 marker');
-    await page.evaluate(()=>{updateLyrics(3.5);});
+    await page.evaluate(()=>{__markTime=3.5;updateLyrics(3.5);});
     assert.equal(await page.locator('#lyricCurrentLine .voices-active').textContent(),'my');
     assert.equal(await page.locator('#lyricParallelWordMarker i').isVisible(),false,'Shared active word gets a single dot');
     assert.equal(await page.locator('#lyricWordMarker').evaluate(node=>node.classList.contains('paired')),true);
     assert.equal(await page.locator('#lyricCurrentLine .voice2-active').count(),1);
-    await page.evaluate(()=>{updateLyrics(4.5);});assert.equal(await page.locator('#lyricCurrentLine .voices-active').textContent(),'eyes');
+    await page.evaluate(()=>{__markTime=4.5;updateLyrics(4.5);});assert.equal(await page.locator('#lyricCurrentLine .voices-active').textContent(),'eyes');
     await page.evaluate(()=>openManualLineSync());await page.locator('[data-sync-focus="parallel"]').tap();
     assert.equal(await page.locator('#manualSyncParallelText').inputValue(),'look through [my eyes]','Selected words survive saving and reopening');
     await page.evaluate(async()=>{setManualSyncMode('word');await startManualSync();pausePlayback();});
@@ -177,7 +177,7 @@ async function main(){
     await page.evaluate(()=>{openManualLineSync();setManualSyncFocus('parallel');$('manualSyncParallelText').value='look through my eyes';});
     await page.locator('#saveManualSync').tap();await page.waitForFunction(()=>manualSyncState===null);
     assert.equal(song.lyricVoices.parallel[0].activeWordIndices,undefined,'No brackets means the entire Voice 2 phrase');
-    await page.evaluate(()=>updateLyrics(1.5));assert.equal(await page.locator('#lyricCurrentLine .voices-active').textContent(),'look');
+    await page.evaluate(()=>{__markTime=1.5;updateLyrics(1.5);});assert.equal(await page.locator('#lyricCurrentLine .voices-active').textContent(),'look');
     // Save another voice while line/word recording retains every pending mark.
     for(const mode of ['line','word'])for(const recordingVoice of model.tracks){
       song={...song,...model.storage(voices)};

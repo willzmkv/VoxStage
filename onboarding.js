@@ -2,7 +2,9 @@
 (() => {
   'use strict';
   if(presentationDevice==='tv'){
-    const connect=()=>{if(!window.__voxstageMenuPagesReady){setTimeout(connect,100);return;}showRemotePanel();};
+    let tvAutoConnectCancelled=false;
+    window.cancelTvAutoConnect=()=>{tvAutoConnectCancelled=true;};
+    const connect=()=>{if(tvAutoConnectCancelled)return;if(!window.__voxstageMenuPagesReady){setTimeout(connect,100);return;}if(current||document.getElementById('display')?.classList.contains('show'))return;showRemotePanel();};
     setTimeout(connect,650);return;
   }
   const mobile=presentationDevice==='phone', en=()=>interfaceLanguage==='en-US';

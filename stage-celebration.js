@@ -392,6 +392,7 @@
     return intro;
   }
 
+  window.cancelStageIntroSplash = () => { if (cancelActiveIntro) cancelActiveIntro(); };
   window.showStageIntroSplash = function (song, singer = 'Convidado') {
     const stage = document.getElementById('display');
     if (!stage) return Promise.resolve();
@@ -667,18 +668,20 @@
           stars: starCount
         }
       };
-      const req = typeof api === 'function'
-        ? api('/api/remote/state', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify(scorePayload)
-          })
-        : fetch('/api/remote/state', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify(scorePayload)
-          });
-      void Promise.resolve(req).catch(() => {});
+      if (typeof mobileNative === 'undefined' || !mobileNative || (typeof androidTv !== 'undefined' && androidTv)) {
+        const req = typeof api === 'function'
+          ? api('/api/remote/state', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify(scorePayload)
+            })
+          : fetch('/api/remote/state', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify(scorePayload)
+            });
+        void Promise.resolve(req).catch(() => {});
+      }
     } catch {}
 
     return new Promise(resolve => {

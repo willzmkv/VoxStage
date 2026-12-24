@@ -18,7 +18,7 @@ async function main(){
    const page=await context.newPage(),errors=[];page.on('pageerror',e=>errors.push(e.stack));
    await page.goto(`http://127.0.0.1:${server.address().port}/`);await page.waitForFunction(()=>window.__voxstageStageReady);
    for(const format of ['tv','phone','pc','auto']){
-    if(await page.evaluate(()=>VoxStageMenu.device==='tv')){await page.waitForFunction(()=>VoxStageMenu.page==='connection');await page.evaluate(()=>voxstageBack());}
+    if(await page.evaluate(()=>VoxStageMenu.device==='tv')){if(await page.evaluate(()=>VoxStageMenu.page==='connection'))await page.evaluate(()=>voxstageBack());else await page.evaluate(()=>window.cancelTvAutoConnect?.());}
     await page.locator('#settingsTop').click();
     await page.locator(await page.evaluate(()=>VoxStageMenu.device==='phone')?'[data-settings-topic="debug"]':'#settingsTabDebug').click();
     await page.locator('#debugInterfaceFormat').selectOption(format);

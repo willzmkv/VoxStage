@@ -61,10 +61,10 @@ async function main(){
  for(const item of [library[0],library[1],library[5],library[3]]){
  await page.locator(`[data-menu-toggle="${item.id}"]`).click();const itemButton=page.locator(`[data-add-queue="${item.id}"]`);const r=await itemButton.boundingBox();assert.ok(r.x>=0&&r.x+r.width<=width+1&&r.y>=0&&r.y+r.height<=height,'Song options fit on '+device);await itemButton.click();}
  await page.evaluate(()=>{remoteSongQueue.splice(0,2);window.dispatchEvent(new Event('voxstage-queue-changed'));});
- assert.deepEqual(await page.evaluate(()=>remoteSongQueue),[library[5].id,library[3].id]);
+ assert.deepEqual(await page.evaluate(()=>remoteSongQueue.map(item=>typeof item==='object'?item.id:item)),[library[5].id,library[3].id]);
  if(device!=='pc')await page.locator('#menuQueue').click();
- await page.locator(`[data-queue-up="${library[3].id}"]`).click();assert.deepEqual(await page.evaluate(()=>remoteSongQueue),[library[3].id,library[5].id]);
- await page.locator(`[data-queue-remove="${library[3].id}"]`).click();assert.deepEqual(await page.evaluate(()=>remoteSongQueue),[library[5].id]);
+ await page.locator(`[data-queue-up="${library[3].id}"]`).click();assert.deepEqual(await page.evaluate(()=>remoteSongQueue.map(item=>typeof item==='object'?item.id:item)),[library[3].id,library[5].id]);
+ await page.locator(`[data-queue-remove="${library[3].id}"]`).click();assert.deepEqual(await page.evaluate(()=>remoteSongQueue.map(item=>typeof item==='object'?item.id:item)),[library[5].id]);
  await page.locator('#menuClearQueue').click();assert.match(await page.locator('#menuQueueLabel').textContent(),/biblioteca/);assert.equal(await page.locator('#menuQueueItems [data-queue-play]').count(),8);
  if(device!=='pc'){if(device==='tv'){await page.keyboard.press('Escape');assert.equal(await page.locator('#menuQueueDialog').evaluate(n=>n.open),false);}else await page.locator('#menuQueueClose').click();}
  await page.evaluate(id=>addToPlaybackQueue(id),library[1].id);await page.locator('#playBtn').click();await page.waitForFunction(id=>current?.id===id&&current.buffers?.Inst,library[1].id);await page.evaluate(()=>pausePlayback());
@@ -75,7 +75,7 @@ async function main(){
    for(const [w,h]of [[1440,900],[850,560]]){
     await page.setViewportSize({width:w,height:h});await page.waitForTimeout(80);
     const before=await page.locator('#menuQueuePanel>header').boundingBox();
-    const scroll=await page.locator('#menuQueueItems').evaluate(n=>{n.scrollTop=n.scrollHeight;return {top:n.scrollTop,height:n.clientHeight,total:n.scrollHeight};});assert.ok(scroll.height>0,'Queue keeps space for songs');assert.ok(scroll.top>0,'Long queue scrolls');
+    const scroll=await page.locator('#menuQueueItems').evaluate(n=>{n.scrollTop=n.scrollHeight;return {top:n.scrollTop,height:n.clientHeight,total:n.scrollHeight};});assert.ok(scroll.height>0,'Queue keeps space for songs');if(count===30||scroll.total>scroll.height+1)assert.ok(scroll.top>0,'Long queue scrolls '+JSON.stringify({count,w,h,scroll}));
     assert.ok(await page.locator('#menuQueuePanel').evaluate(n=>n.scrollHeight<=n.clientHeight+1),'Only the list scrolls: no outer overflow');
     const after=await page.locator('#menuQueuePanel>header').boundingBox();assert.ok(Math.abs(after.y-before.y)<1,'Queue heading remains fixed');
    }

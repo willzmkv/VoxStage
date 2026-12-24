@@ -176,7 +176,7 @@ async function main(){
       await page.evaluate(()=>updateLyrics(4.5));await page.waitForTimeout(50);
       assert.equal(await page.locator('#lyricSecondLine').isVisible(),true,'Only the new solo enters Voice 2 lane');
       assert.equal(await page.locator('#lyricCurrentLine').isVisible(),false,'Finished main phrase is hidden with geometry retained');
-      const after=await page.locator('#lyrics').boundingBox();assert.equal(after.y,before.y,'Voice 2 cannot move the main lyric block');
+      const after=await page.locator('#lyrics').boundingBox();assert.ok(Math.abs(after.y-before.y)<0.5,'Voice 2 cannot move the main lyric block '+JSON.stringify({before:before.y,after:after.y}));
       const overlay=await page.locator('#lyricSecondLine').boundingBox();
       assert.ok(overlay.x>=0&&overlay.y>=0&&overlay.x+overlay.width<=form.width+1&&overlay.y+overlay.height<=form.height+1,'Voice 2 fits on screen');
       assert.ok(overlay.y+overlay.height<=after.y+2 || overlay.x+overlay.width<=after.x+2 || overlay.x>=after.x+after.width-2,'Separate Voice 2 lane stays clear of the main block');

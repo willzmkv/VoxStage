@@ -240,8 +240,10 @@
       if (generation !== prepareSequence || host.state().song?.id !== state.song.id) return;
       const voiced = reference.frequencies.reduce((count, value) => count + (value > 0 ? 1 : 0), 0);
       if (voiced * reference.step < 2) throw new Error('Não encontrei pelo menos 2 segundos de melodia confiável. Escolha um vocal isolado diferente.');
-      liveWorker = new Worker('audio/pitch-worker.js'); liveWorker.onmessage = event => acceptLive(event.data);
-      liveWorker.onerror = () => { stopScoring('error'); status('Falha na análise do microfone. Tente ativar novamente.'); };
+      const worker = new Worker('audio/pitch-worker.js');
+      liveWorker = worker;
+      worker.onmessage = event => { if (liveWorker === worker && generation === prepareSequence) acceptLive(event.data); };
+      worker.onerror = () => { if (liveWorker === worker && generation === prepareSequence) { stopScoring('error'); status('Falha na análise do microfone. Tente ativar novamente.'); } };
       if(settings.device==='phone') {
         await host.api('/api/remote/host-info');
         phoneSession=crypto.randomUUID();
@@ -308,7 +310,7 @@
   function stopScoring(reason = 'partial') {
     const wasArmed = armed,wasPreparing=preparing; armed = false; preparing = false; prepareSequence++; epoch++; pendingLive = null;
     referenceWorker?.terminate(); referenceWorker = null; rejectReference?.(new Error('Preparação cancelada.')); rejectReference = null;
-    liveWorker?.terminate(); liveWorker = null;
+    if (liveWorker) { liveWorker.onmessage = null; liveWorker.onerror = null; liveWorker.terminate(); liveWorker = null; }
     displaySmoother.reset();
     try { capture?.port.postMessage({type:'stop'}); capture?.disconnect(); capture?.port.close(); } catch {}
     try { source?.disconnect(); sink?.disconnect(); } catch {}

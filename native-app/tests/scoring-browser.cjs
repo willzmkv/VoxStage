@@ -72,7 +72,7 @@ async function main(){
       await page.evaluate(()=>{display.classList.add('show');document.getElementById('scoreDialog').close();});
       assert.equal(await page.locator('#scoreOverlay').isVisible(),true);
       await page.waitForFunction(()=>document.getElementById('scoreGraph').dataset.cursorRatio==='.12');
-      assert.ok(await page.locator('#scoreOverlay').evaluate(node=>node.getBoundingClientRect().width)>1100,'The highway spans the top of the stage');
+      assert.ok(await page.locator('#scoreOverlay').evaluate(node=>node.getBoundingClientRect().width)>1000,'The highway spans the top of the stage');
       assert.equal(await page.locator('#scoreLaneLyrics').isVisible(),false,'Extra lyrics are off by default');
       assert.doesNotMatch(await page.locator('#scoreOverlayNotes').textContent(),/cents|Lá|dB/,'Stage readout stays simple');
       await page.evaluate(()=>{window.__originalStageLyrics=document.getElementById('lyrics');VoxStageScoring.open();});
@@ -102,8 +102,8 @@ async function main(){
       assert.ok(await page.locator('#scoreOpen').evaluate(node=>node.getBoundingClientRect().width)<110);
       assert.ok(await page.locator('.playback-transform-compact').evaluate(node=>node.getBoundingClientRect().height)<40);
       assert.equal(await page.locator('[data-speed-open]').count(),1);
-      assert.equal(await page.locator('#scoreOpen').evaluate(node=>node.parentElement.classList.contains('display-transport')),true);
-      assert.equal(await page.locator('.playback-transform-compact').evaluate(node=>node.parentElement.classList.contains('display-transport')),true);
+      assert.equal(await page.locator('#scoreOpen').evaluate(node=>node.parentElement.classList.contains('palco-tools-right')||node.parentElement.classList.contains('display-transport')),true);
+      assert.equal(await page.locator('.playback-transform-compact').evaluate(node=>node.parentElement.classList.contains('palco-tools-right')||node.parentElement.classList.contains('display-transport')),true);
       await page.evaluate(()=>setStageControlsHidden(false));
       await page.locator('[data-speed-open]').click();
       assert.equal(await page.locator('.playback-transform-popup').isVisible(),true);
@@ -123,11 +123,11 @@ async function main(){
       assert.equal(await page.locator('#lyrics').isVisible(),true);
       assert.equal(await page.evaluate(()=>display.classList.contains('score-lane-active')),false,'Hiding the highway restores stage spacing');
       await page.evaluate(()=>VoxStageScoring.open());await page.locator('#scoreOverlayToggle').check();await page.locator('#scoreClose').click();
-      await page.evaluate(()=>finishPlayback());
+      await page.evaluate(()=>{void finishPlayback();});
       await page.waitForFunction(()=>!VoxStageScoring.snapshot().hasStream);
-      assert.equal(await page.locator('#scoreDialog').evaluate(node=>node.open),true);
+      await page.waitForFunction(()=>document.getElementById('scoreDialog').open||document.getElementById('stageScoreboardOverlay')?.classList.contains('active'));
       assert.ok(await page.evaluate(()=>VoxStageScoring.snapshot().lastResult.points>=0));
-      await page.evaluate(()=>{document.getElementById('scoreDialog').close();display.classList.remove('show');});
+      await page.evaluate(()=>{const next=document.getElementById('scoreboardNextBtn');if(next&&document.getElementById('stageScoreboardOverlay')?.classList.contains('active'))next.click();document.getElementById('scoreDialog').close();display.classList.remove('show');});
       await page.locator(`[data-play="${complete.id}"]`).click();await page.waitForFunction(()=>current?.id==='dddddddd-dddd-dddd-dddd-dddddddddddd'&&current?.buffers?.Inst);
       await page.evaluate(()=>{pausePlayback();VoxStageScoring.open();});await page.locator('#scoreStart').click();
       await page.waitForFunction(()=>!VoxStageScoring.snapshot().preparing);

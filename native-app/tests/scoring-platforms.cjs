@@ -60,7 +60,8 @@ async function verifyTransformPopup(page,open=true){
   assert.ok(layout.bottom<=layout.barTop-8,JSON.stringify(layout));assert.ok(layout.left>=8&&layout.right<=layout.width-8,JSON.stringify(layout));assert.ok(layout.visible,'Popup is above stage controls and receives input');
 }
 async function main(){
-  const fixture=spawn('py',['-3.13',path.join(__dirname,'phone-fixture.py')],{cwd:root,env:{...process.env,VOXSTAGE_DATA_DIR:data},stdio:['ignore','pipe','pipe']});let browser;let stderr='';fixture.stderr.on('data',chunk=>stderr+=chunk);
+  const pythonCmd=process.env.PYTHON||(process.platform==='win32'?'python':'python3');
+  const fixture=spawn(pythonCmd,[path.join(__dirname,'phone-fixture.py')],{cwd:root,env:{...process.env,VOXSTAGE_DATA_DIR:data},stdio:['ignore','pipe','pipe']});let browser;let stderr='';fixture.stderr.on('data',chunk=>stderr+=chunk);
   try {
     const port=await new Promise((resolve,reject)=>{const timeout=setTimeout(()=>reject(new Error('Fixture did not start: '+stderr)),15000);fixture.once('exit',code=>reject(new Error('Fixture exited '+code+' '+stderr)));fixture.stdout.once('data',chunk=>{clearTimeout(timeout);resolve(Number(String(chunk).trim()));});});
     const origin=`http://127.0.0.1:${port}`;browser=await chromium.launch({headless:true,channel:'msedge',args:['--mute-audio']});
@@ -102,7 +103,7 @@ async function main(){
     await mobile.waitForFunction(()=>lyrics.getBoundingClientRect().top>=document.getElementById('scoreOverlay').getBoundingClientRect().bottom);
     await mobile.screenshot({path:path.join(artifacts,'rc-android-landscape.png')});
     for(const viewport of [{width:640,height:360},{width:560,height:280},{width:844,height:390}]){
-      await mobile.setViewportSize(viewport);await mobile.evaluate(()=>setStageControlsHidden(true));
+      await mobile.setViewportSize(viewport);await mobile.evaluate(()=>setStageControlsHidden(true,'manual'));
       await mobile.waitForTimeout(200);
       const room=await mobile.evaluate(()=>{const lane=scoreOverlay.getBoundingClientRect(),text=lyrics.getBoundingClientRect(),toggle=mobileControlsToggle.getBoundingClientRect();return{laneHeight:lane.height,laneBottom:lane.bottom,textTop:text.top,textHeight:text.height,screenHeight:innerHeight,toggleRight:toggle.right,laneLeft:lane.left};});
       assert.ok(room.laneHeight<viewport.height*.30,JSON.stringify(room));
@@ -111,6 +112,7 @@ async function main(){
       await mobile.locator('#lyrics').click();await mobile.waitForFunction(()=>playing);
       await mobile.locator('#lyrics').click();await mobile.waitForFunction(()=>!playing);
       assert.equal(await mobile.evaluate(()=>VoxStageScoring.snapshot().armed),true,'Touch pause preserves scoring session');
+      if(await mobile.locator('#stageMoreOpen').isVisible())await mobile.locator('#stageMoreOpen').click();
       await mobile.locator('#mobileControlsToggle').click();
       assert.equal(await mobile.evaluate(()=>display.classList.contains('mobile-controls-hidden')),false,'Transport can always be restored');
     }

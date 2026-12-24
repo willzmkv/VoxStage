@@ -127,6 +127,7 @@ async function main() {
     assert.equal(await page.locator('#volLead').isVisible(),true);
     await page.evaluate(()=>pausePlayback());
     await page.locator('#addTop').click();
+    if(await page.locator('[data-import-source="youtube"]').isVisible())await page.locator('[data-import-source="youtube"]').click();
     let automaticMetadataRequests=0;
     await page.route('**/api/youtube/metadata',route=>{automaticMetadataRequests++;return route.fulfill({json:{}});});
     await page.route('**/api/youtube/search',route=>route.fulfill({json:{results:[
@@ -182,6 +183,7 @@ async function main() {
     assert.equal(blockedChecks,true);
     assert.equal(blockedRequests,1,'A bot block must stop further automatic video queries');
     await page.unroute('**/api/youtube/metadata');
+    await page.locator('#menuImportStep1').click();
     await page.locator('#titleInput').fill('Capa');
     await page.evaluate(()=>{$('artworkProvider').value='itunes';});
     let coverRequests=0, coverMode='recover',coverBody=null;
@@ -241,7 +243,7 @@ async function main() {
     assert.equal(await page.locator('.artwork-result').count(),1);
     assert.match(await page.locator('#artworkResults').textContent(),/Official video/);
     assert.doesNotMatch(await page.locator('#artworkResults').textContent(),/Catalog cover/);
-    await page.locator('#youtubeQuery').fill('Something typed but never searched');
+    await page.evaluate(()=>{$('youtubeQuery').value='Something typed but never searched';});
     await page.locator('#artworkSearch').click();
     await page.waitForFunction(()=>!document.getElementById('artworkSearch').disabled);
     assert.equal(artworkYoutubeRequests.length,2,'Reusing standard video results depends on the completed search, not the current input');
@@ -352,6 +354,7 @@ async function main() {
     assert.equal(retrySearches,3);
     assert.ok(cancelSearches<=1,'Busca cancelada não deve repetir o pedido');
     await page.evaluate(()=>{
+      window.__realPos357=playbackPosition;window.__testPos=39;playbackPosition=()=>window.__testPos;
       const silent={sampleRate:1000,duration:100,getChannelData:()=>new Float32Array(100000)};
       display.classList.add('show');
       current={id:'chorus',buffers:{Inst:silent,Lead:silent},lyricLines:[
@@ -365,7 +368,7 @@ async function main() {
     assert.equal(await page.locator('#lyricPauseIndicator').isVisible(),false);
     await page.evaluate(()=>{current.manualVocalSilences=[{startMs:36000,endMs:80000}];updateLyrics(39);});
     assert.equal(await page.locator('#lyricWordMarker i').isVisible(),true);
-    await page.evaluate(()=>updateLyrics(75));
+    await page.evaluate(()=>{window.__testPos=75;updateLyrics(75);});
     assert.equal(await page.locator('#lyricWordMarker i').isVisible(),false);
     assert.equal(await page.locator('#lyricPauseIndicator').isVisible(),true);
     assert.equal(await page.locator('#lyricCurrentLine').isVisible(),true);
@@ -375,6 +378,7 @@ async function main() {
       return hasLyricTrackingNear(1950) && !hasLyricTrackingNear(3000);
     }),true);
     console.log('PASS 1.1: autofill, acoplar sem duplicação, busca instantânea/503/cancelamento e silêncio sem ocultar letra.');
+    await page.evaluate(()=>{playbackPosition=window.__realPos357;});
     await page.evaluate(async()=>{await playSong(songs[1].id);await setPlaybackTransform(1.25,4);});
     await page.waitForTimeout(700);
     assert.equal(await page.evaluate(()=>current.engine.speed),1.25);
@@ -425,14 +429,15 @@ async function main() {
     await mobile.goto(origin); await mobile.waitForFunction(()=>window.__voxstageUiReady);
     await mobile.locator('.setup-wizard.show').waitFor();
     await mobile.evaluate(()=>document.querySelector('.setup-wizard').classList.remove('show'));
-    await mobile.evaluate(()=>settingsDialog.classList.add('show'));
-    await mobile.locator('[data-settings-tab="about"]').click();
+    await mobile.locator('#settingsTop').click();
+    await mobile.locator('[data-settings-topic="about"]').click();
     await mobile.waitForFunction(()=>document.querySelector('.about-app img').naturalWidth>0);
     assert.equal(await mobile.locator('#aboutAppVersion').textContent(),await mobile.evaluate(()=>VoxStageBuildInfo.label));
     assert.ok(await mobile.locator('.about-app').evaluate(node=>node.scrollWidth<=node.clientWidth),'About fits the narrow settings pane');
     await mobile.screenshot({path:path.join(artifacts,'about-android.png')});
-    await mobile.locator('[data-settings-tab="playback"]').click();
-    await mobile.evaluate(()=>settingsDialog.classList.remove('show'));
+    await mobile.locator('#menuSettingsBack').click();
+    await mobile.locator('[data-settings-topic="playback"]').click();
+    await mobile.locator('#closeProcessing').click();
     assert.equal(await mobile.locator('[data-settings-tab="local"]').count(),0);
     assert.equal(await mobile.locator('.mobile-ytdlp-settings').count(),0);
     assert.equal(await mobile.locator('#syncPcLibrary').textContent(),'Conectar');
@@ -446,7 +451,9 @@ async function main() {
     await mobile.waitForFunction(()=>calls.some(call=>call.command==='mobile_mvsep_save_config'));
     assert.equal(await mobile.evaluate(()=>calls.some(call=>call.command==='mobile_mvsep_validate_token')),false);
     await mobile.waitForTimeout(750);
+    if(await mobile.locator('#setupWizardClose').isVisible())await mobile.locator('#setupWizardClose').click();
     await mobile.locator('#addTop').click();
+    await mobile.locator('#menuImportStep1').click();
     const filename='20261012_musica_completa_muito_longa_instrumental_e_backing_vocals_versao_ao_vivo.wav';
     await mobile.evaluate(name=>{chosenFiles=[{name:'source.wav',label:name,role:'source'}];drawAssignments()},filename);
     await mobile.locator('.file-name').click();
@@ -476,19 +483,22 @@ async function main() {
     assert.equal(converted.source,source); assert.equal(converted.separationStatus,undefined);
     assert.equal(await mobile.locator('#titleInput').inputValue(),'Edição feita durante a separação');
     await mobile.waitForFunction(()=>!youtubeProcessing);
+    await mobile.evaluate(()=>{document.getElementById('closeModal').click();});
+    await mobile.locator('#menuQueue').click();
     assert.match(await mobile.locator('.upload-activity-button').textContent(),/Envio concluído/);
-    await mobile.evaluate(()=>{document.getElementById('closeModal').click();uploadActivityButton.click();});
+    await mobile.evaluate(()=>{document.getElementById('menuQueueDialog').close();uploadActivityButton.click();});
     assert.equal(await mobile.locator('.upload-activity-dialog').isVisible(),true);
     assert.equal(await mobile.locator('.upload-activity-dialog progress').getAttribute('value'),'100');
     assert.match(await mobile.locator('.upload-activity-dialog p').textContent(),/salva na biblioteca/);
     await mobile.locator('.upload-activity-return').click();
+    if(await mobile.locator('#menuImportStep2').isVisible())await mobile.locator('#menuImportStep2').click();
     await mobile.locator('#saveSong').click();
     await mobile.waitForFunction(()=>library[0].title==='Edição feita durante a separação');
-    await mobile.evaluate(async()=>{await playSong(library[0].id);display.classList.add('show');setStageControlsHidden(true);});
+    await mobile.evaluate(async()=>{await playSong(library[0].id);display.classList.add('show');setStageControlsHidden(true,'manual');});
     assert.equal(await mobile.locator('#quickExitDisplay').isVisible(),true);
-    const hideBox=await mobile.locator('#mobileControlsToggle').boundingBox();
-    const exitBox=await mobile.locator('#quickExitDisplay').boundingBox();
-    assert.ok(Math.abs(hideBox.y-exitBox.y)<2 && exitBox.x>hideBox.x+hideBox.width,JSON.stringify({hideBox,exitBox}));
+    await mobile.locator('#stageMoreOpen').click();
+    assert.equal(await mobile.locator('#mobileControlsToggle').isVisible(),true);
+    await mobile.keyboard.press('Escape');
     await mobile.locator('#quickExitDisplay').click();
     assert.equal(await mobile.locator('#display').isVisible(),false);
     assert.equal(await mobile.evaluate(()=>library[0].source),source);
