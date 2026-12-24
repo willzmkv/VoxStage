@@ -44,6 +44,7 @@ async fn ensure_started(app: &AppHandle) -> Result<HostHandle, String> {
         host_type: "tv".to_string(),
         port: 8000,
         remote_html: include_bytes!("../../web-dist/remote.html").to_vec(),
+        static_root: None,
         allow_loopback_admin: false,
         on_save_mvsep_key: Some(hook),
     };

@@ -79,6 +79,7 @@ pub struct HostConfig {
     pub host_type: String,
     pub port: u16,
     pub remote_html: Vec<u8>,
+    pub static_root: Option<PathBuf>,
     pub allow_loopback_admin: bool,
     pub on_save_mvsep_key: Option<MvsepSaveHook>,
 }
@@ -109,6 +110,7 @@ pub struct ServerState {
     host_type: String,
     port: u16,
     remote_html: Vec<u8>,
+    static_root: Option<PathBuf>,
     allow_loopback_admin: bool,
     on_save_mvsep_key: Option<MvsepSaveHook>,
     token: RwLock<String>,
@@ -270,6 +272,7 @@ impl ServerState {
             host_type: config.host_type,
             port: config.port,
             remote_html: config.remote_html,
+            static_root: config.static_root,
             allow_loopback_admin: config.allow_loopback_admin,
             on_save_mvsep_key: config.on_save_mvsep_key,
             token: RwLock::new(new_token()),
@@ -723,18 +726,69 @@ async fn handle_get_library(State(state): State<Arc<ServerState>>, headers: Head
     Json(state.visible_library().await).into_response()
 }
 
-async fn handle_get_remote_media(
+async fn handle_root_or_desktop(
     State(state): State<Arc<ServerState>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+) -> Response {
+    if state.allow_loopback_admin && is_loopback_ip(addr.ip()) {
+        if let Some(root) = &state.static_root {
+            if let Ok(html) = fs::read(root.join("index.html")).await {
+                return (
+                    [(
+                        header::CONTENT_SECURITY_POLICY,
+                        HeaderValue::from_static(
+                            "default-src 'self' data: blob:; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' https: data: blob:; media-src 'self' blob: data:; connect-src 'self' ws: wss: https://lrclib.net https://www.mvsep.com https://itunes.apple.com https://coverartarchive.org https://archive.org; font-src 'self' data:; worker-src 'self' blob:; frame-ancestors 'none'; object-src 'none'; base-uri 'self'",
+                        ),
+                    )],
+                    Html(html),
+                )
+                    .into_response();
+            }
+        }
+    }
+    Html(state.remote_html.clone()).into_response()
+}
+
+async fn handle_build_mode(
+    State(state): State<Arc<ServerState>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+) -> Response {
+    if !state.allow_loopback_admin || !is_loopback_ip(addr.ip()) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let debug = std::env::var("VOXSTAGE_DEBUG_BUILD").ok().as_deref() == Some("1");
+    Json(json!({ "debug": debug })).into_response()
+}
+
+async fn handle_desktop_library_get(
+    State(state): State<Arc<ServerState>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+) -> Response {
+    if !state.allow_loopback_admin || !is_loopback_ip(addr.ip()) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    match state.read_library_raw().await {
+        Ok(items) => Json(items).into_response(),
+        Err(err) => json_error(StatusCode::INTERNAL_SERVER_ERROR, err),
+    }
+}
+
+async fn handle_desktop_music(
+    State(state): State<Arc<ServerState>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     AxumPath(name): AxumPath<String>,
 ) -> Response {
-    if !state.is_authorized_bearer(&headers).await {
-        return json_error(StatusCode::UNAUTHORIZED, "Sessão remota inválida.");
+    if !state.allow_loopback_admin || !is_loopback_ip(addr.ip()) {
+        return StatusCode::FORBIDDEN.into_response();
     }
     if !valid_safe_media_name(&name) {
         return StatusCode::NOT_FOUND.into_response();
     }
-    let path = state.music_dir().join(&name);
+    stream_media_file(state.music_dir().join(&name), &name, &headers, true).await
+}
+
+async fn stream_media_file(path: PathBuf, name: &str, headers: &HeaderMap, sandbox_csp: bool) -> Response {
     let mut file = match fs::File::open(&path).await {
         Ok(f) => f,
         Err(_) => return StatusCode::NOT_FOUND.into_response(),
@@ -796,14 +850,31 @@ async fn handle_get_remote_media(
         } else {
             StatusCode::OK
         })
-        .header(header::CONTENT_TYPE, mime_for_media(&name))
+        .header(header::CONTENT_TYPE, mime_for_media(name))
         .header(header::CONTENT_LENGTH, len.to_string())
         .header(header::ACCEPT_RANGES, "bytes");
     if partial {
         resp = resp.header(header::CONTENT_RANGE, format!("bytes {start}-{end}/{size}"));
     }
+    if sandbox_csp {
+        resp = resp.header(header::CONTENT_SECURITY_POLICY, "sandbox; default-src 'none'");
+    }
     resp.body(axum::body::Body::from_stream(stream))
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+async fn handle_get_remote_media(
+    State(state): State<Arc<ServerState>>,
+    headers: HeaderMap,
+    AxumPath(name): AxumPath<String>,
+) -> Response {
+    if !state.is_authorized_bearer(&headers).await {
+        return json_error(StatusCode::UNAUTHORIZED, "Sessão remota inválida.");
+    }
+    if !valid_safe_media_name(&name) {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    stream_media_file(state.music_dir().join(&name), &name, &headers, true).await
 }
 
 async fn handle_get_microphone(
@@ -1586,11 +1657,14 @@ async fn handle_admin_request_decision(
 
 pub fn build_router(state: Arc<ServerState>) -> Router {
     Router::new()
-        .route("/", get(handle_remote_page))
+        .route("/", get(handle_root_or_desktop))
         .route("/remote", get(handle_remote_page))
         .route("/remote/", get(handle_remote_page))
         .route("/api/health", get(handle_health))
         .route("/api/capabilities", get(handle_capabilities))
+        .route("/api/build-mode", get(handle_build_mode))
+        .route("/api/library", get(handle_desktop_library_get))
+        .route("/music/{name}", get(handle_desktop_music))
         .route("/api/remote/ws", get(handle_ws))
         .route(
             "/api/remote/state",
@@ -1700,6 +1774,7 @@ mod tests {
                 host_type: "tv".to_string(),
                 port: 0,
                 remote_html: b"<html>remote</html>".to_vec(),
+                static_root: None,
                 allow_loopback_admin,
                 on_save_mvsep_key: None,
             },
@@ -1936,12 +2011,40 @@ mod tests {
 
     #[tokio::test]
     async fn websocket_requires_auth_and_pushes_state() {
+        use tokio_tungstenite::{connect_async, tungstenite::Message as WsMessage};
+
         let (handle, dir, token) = spawn_test_server(false).await;
         let ws_url = format!("ws://{}/api/remote/ws", handle.local_addr());
 
-        // Subscribe via broadcast channel directly + verify WS path via raw HTTP upgrade check?
-        // Use handle.state().events directly to ensure zero extra test-only crate deps.
-        let mut rx = handle.state().events.subscribe();
+        // 1. Wrong token must receive Unauthorized error and close
+        let (mut bad_ws, _) = connect_async(&ws_url).await.expect("ws connect should succeed");
+        bad_ws
+            .send(WsMessage::Text(json!({ "type": "auth", "token": "wrong" }).to_string().into()))
+            .await
+            .unwrap();
+        let reply = timeout(Duration::from_secs(2), bad_ws.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let parsed: Value = serde_json::from_str(reply.to_text().unwrap()).unwrap();
+        assert_eq!(parsed["type"], "error");
+        assert_eq!(parsed["error"], "Unauthorized");
+
+        // 2. Valid auth frame receives initial state snapshot + live broadcast push
+        let (mut ok_ws, _) = connect_async(&ws_url).await.expect("ws connect should succeed");
+        ok_ws
+            .send(WsMessage::Text(json!({ "type": "auth", "token": token }).to_string().into()))
+            .await
+            .unwrap();
+        let initial = timeout(Duration::from_secs(2), ok_ws.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let initial_val: Value = serde_json::from_str(initial.to_text().unwrap()).unwrap();
+        assert_eq!(initial_val["type"], "state");
+
         handle
             .admin_api(
                 "/api/remote/state",
@@ -1950,15 +2053,16 @@ mod tests {
             )
             .await
             .unwrap();
-        let ev = timeout(Duration::from_secs(1), rx.recv())
+
+        let pushed = timeout(Duration::from_secs(2), ok_ws.next())
             .await
             .unwrap()
+            .unwrap()
             .unwrap();
-        assert_eq!(ev["type"], "state");
-        assert_eq!(ev["data"]["title"], "Ao Vivo");
-        assert_eq!(ev["data"]["singer"], "João");
-        assert!(!token.is_empty());
-        assert!(ws_url.starts_with("ws://"));
+        let pushed_val: Value = serde_json::from_str(pushed.to_text().unwrap()).unwrap();
+        assert_eq!(pushed_val["type"], "state");
+        assert_eq!(pushed_val["data"]["title"], "Ao Vivo");
+        assert_eq!(pushed_val["data"]["singer"], "João");
 
         let _ = fs::remove_dir_all(dir).await;
     }

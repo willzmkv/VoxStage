@@ -18,6 +18,7 @@ use serde_json::{json, Value};
 use tauri::{AppHandle, Emitter, Manager};
 mod remote_server;
 mod secrets;
+mod sidecar;
 mod tv_host;
 #[cfg(mobile)]
 use tv_host::mobile_tv_host_api;
@@ -26,9 +27,11 @@ mod phone_microphone;
 #[tauri::command]
 fn is_debug_build() -> bool { cfg!(debug_assertions) }
 
+#[cfg(not(mobile))]
+use std::process::Child;
 #[cfg(all(not(mobile), any(not(debug_assertions), feature = "desktop-standalone")))]
 use std::{
-    process::{Child, Command, Stdio},
+    process::{Command, Stdio},
 };
 
 static MOBILE_MVSEP_JOBS: OnceLock<Mutex<HashMap<String, Value>>> = OnceLock::new();
@@ -1165,10 +1168,29 @@ fn mobile_music_dir_from_app_data(app: &AppHandle) -> Result<PathBuf, String> {
 #[cfg(all(not(mobile), any(not(debug_assertions), feature = "desktop-standalone")))]
 struct BackendProcess(Mutex<Option<Child>>);
 
+#[cfg(all(not(mobile), any(not(debug_assertions), feature = "desktop-standalone")))]
+struct RustDesktopServer {
+    _runtime: tokio::runtime::Runtime,
+    _handle: remote_server::HostHandle,
+}
+
 #[cfg(not(mobile))]
-fn wait_for_server() -> Result<(), Box<dyn std::error::Error>> {
+fn wait_for_server(child: Option<&Mutex<Option<Child>>>) -> Result<(), Box<dyn std::error::Error>> {
     let deadline = Instant::now() + Duration::from_secs(25);
     while Instant::now() < deadline {
+        if let Some(child_lock) = child {
+            if let Ok(mut guard) = child_lock.lock() {
+                if let Some(proc_child) = guard.as_mut() {
+                    if let Ok(Some(status)) = proc_child.try_wait() {
+                        return Err(io::Error::new(
+                            io::ErrorKind::BrokenPipe,
+                            format!("O servidor local do VoxStage encerrou inesperadamente ({status})."),
+                        )
+                        .into());
+                    }
+                }
+            }
+        }
         if TcpStream::connect(("127.0.0.1", APP_PORT)).is_ok() {
             return Ok(());
         }
@@ -1182,23 +1204,82 @@ fn wait_for_server() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 #[cfg(all(not(mobile), any(not(debug_assertions), feature = "desktop-standalone")))]
+fn start_rust_desktop_server(app: &tauri::App) -> Result<RustDesktopServer, Box<dyn std::error::Error>> {
+    let resources = app.path().resource_dir()?.join("app");
+    let data_dir = resolve_desktop_data_dir(app, &resources)?;
+    let remote_html = std::fs::read(resources.join("remote.html")).unwrap_or_default();
+    let bind: std::net::SocketAddr = format!(
+        "{}:{}",
+        std::env::var("VOXSTAGE_HOST").unwrap_or_else(|_| "127.0.0.1".to_string()),
+        APP_PORT
+    )
+    .parse()?;
+    let config_path = data_dir.join("mvsep-config.json");
+    let hook: remote_server::MvsepSaveHook = std::sync::Arc::new(move |token: String| {
+        #[cfg(windows)]
+        {
+            secrets::save_mvsep_token(&config_path, &token)
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (&config_path, token);
+            Err("Armazenamento seguro ainda não disponível nesta plataforma.".to_string())
+        }
+    });
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .thread_name("voxstage-desktop-axum")
+        .build()?;
+    let config = remote_server::HostConfig {
+        data_dir,
+        host_type: "pc".to_string(),
+        port: APP_PORT,
+        remote_html,
+        static_root: Some(resources),
+        allow_loopback_admin: true,
+        on_save_mvsep_key: Some(hook),
+    };
+    let handle = runtime.block_on(remote_server::start_listener(bind, config))?;
+    Ok(RustDesktopServer {
+        _runtime: runtime,
+        _handle: handle,
+    })
+}
+
+#[cfg(all(not(mobile), any(not(debug_assertions), feature = "desktop-standalone")))]
+fn resolve_desktop_data_dir(app: &tauri::App, resources: &Path) -> Result<PathBuf, Box<dyn std::error::Error>> {
+    let default_data = app.path().app_data_dir()?;
+    let previous_data = if cfg!(debug_assertions) {
+        resources.ancestors().find_map(|ancestor| {
+            [ancestor.join("dev-data"), ancestor.join("native-app/dev-data")]
+                .into_iter()
+                .find(|candidate| candidate.join("library.json").is_file())
+        })
+    } else {
+        None
+    };
+    let data_dir = std::env::var_os("VOXSTAGE_DATA_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            if default_data.join("library.json").is_file() {
+                default_data.clone()
+            } else {
+                previous_data.unwrap_or(default_data)
+            }
+        });
+    std::fs::create_dir_all(&data_dir)?;
+    Ok(data_dir)
+}
+
+#[cfg(all(not(mobile), any(not(debug_assertions), feature = "desktop-standalone")))]
 fn start_packaged_backend(app: &tauri::App) -> Result<Child, Box<dyn std::error::Error>> {
     let resources = app.path().resource_dir()?.join("app");
     if TcpStream::connect(("127.0.0.1", APP_PORT)).is_ok() {
         return Err(io::Error::new(io::ErrorKind::AddrInUse,
             "A porta 8000 está em uso. Feche a outra janela/servidor do VoxStage e abra novamente.").into());
     }
-    let default_data = app.path().app_data_dir()?;
-    // A portable release beside an existing development checkout uses its library.
-    // A fresh installation stores songs in AppData; an explicit override wins.
-    let previous_data = resources.ancestors().find_map(|ancestor| {
-        [ancestor.join("dev-data"), ancestor.join("native-app/dev-data")].into_iter()
-            .find(|candidate| candidate.join("library.json").is_file())
-    });
-    let data_dir = std::env::var_os("VOXSTAGE_DATA_DIR").map(PathBuf::from)
-        .unwrap_or_else(|| if default_data.join("library.json").is_file() { default_data.clone() }
-            else { previous_data.unwrap_or(default_data) });
-    std::fs::create_dir_all(&data_dir)?;
+    let data_dir = resolve_desktop_data_dir(app, &resources)?;
     let bundled_python = resources.join("python/python.exe");
     let mut command = if cfg!(windows) && bundled_python.is_file() {
         let mut command = Command::new(bundled_python);
@@ -1214,7 +1295,9 @@ fn start_packaged_backend(app: &tauri::App) -> Result<Child, Box<dyn std::error:
         command
     };
 
-    let log = OpenOptions::new().create(true).append(true).open(data_dir.join("voxstage-server.log"))?;
+    let log_path = data_dir.join("voxstage-server.log");
+    sidecar::rotate_log_if_large(&log_path, 5 * 1024 * 1024);
+    let log = OpenOptions::new().create(true).append(true).open(log_path)?;
     let runtime_bin = resources.join("bin");
     let mut runtime_path = vec![runtime_bin];
     runtime_path.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()));
@@ -1281,9 +1364,26 @@ pub fn run() {
     #[cfg(not(mobile))]
     let builder = builder.setup(|app| {
         #[cfg(any(not(debug_assertions), feature = "desktop-standalone"))]
-        app.manage(BackendProcess(Mutex::new(Some(start_packaged_backend(app)?))));
-
-        wait_for_server()?;
+        {
+            if std::env::var("VOXSTAGE_RUST_SERVER").ok().as_deref() == Some("1") {
+                app.manage(start_rust_desktop_server(app)?);
+                wait_for_server(None)?;
+            } else {
+                let backend = BackendProcess(Mutex::new(Some(start_packaged_backend(app)?)));
+                if let Err(err) = wait_for_server(Some(&backend.0)) {
+                    if let Ok(mut guard) = backend.0.lock() {
+                        if let Some(child) = guard.as_mut() {
+                            let _ = child.kill();
+                            let _ = child.wait();
+                        }
+                    }
+                    return Err(err);
+                }
+                app.manage(backend);
+            }
+        }
+        #[cfg(all(debug_assertions, not(feature = "desktop-standalone")))]
+        wait_for_server(None)?;
         // Create packaged HTTP windows only after the backend accepts connections.
         for config in app.config().app.windows.iter().filter(|window| !window.create) {
             if let tauri::WebviewUrl::External(url) = &config.url {

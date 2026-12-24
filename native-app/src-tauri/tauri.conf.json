@@ -58,6 +58,7 @@
       "../../fonts/Manrope-Variable.ttf": "app/fonts/Manrope-Variable.ttf",
       "../../fonts/OFL-Manrope.txt": "app/fonts/OFL-Manrope.txt",
       "../../server.py": "app/server.py",
+      "../../sidecar.py": "app/sidecar.py",
       "../../index.html": "app/index.html",
       "../../app.js": "app/app.js",
       "../../auto-sync.js": "app/auto-sync.js",
