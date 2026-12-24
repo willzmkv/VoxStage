@@ -25,10 +25,10 @@
       "assetProtocol": {
         "enable": true,
         "scope": [
-          "$APPDATA/**"
+          "$APPDATA/music/**"
         ]
       },
-      "csp": null
+      "csp": "default-src 'self' asset: http://asset.localhost https://asset.localhost data: blob:; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' asset: http://asset.localhost https://asset.localhost https: data: blob:; media-src 'self' asset: http://asset.localhost https://asset.localhost blob: data:; connect-src 'self' http://127.0.0.1:* https://lrclib.net https://www.mvsep.com https://itunes.apple.com https://coverartarchive.org https://archive.org ipc: http://ipc.localhost; font-src 'self' data:; worker-src 'self' blob:; frame-ancestors 'none'; object-src 'none'; base-uri 'self'"
     }
   },
   "bundle": {

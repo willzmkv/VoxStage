@@ -12,8 +12,10 @@ import hmac
 from ctypes import wintypes
 import mimetypes
 import os
+import posixpath
 import re
 import shutil
+import ssl
 import subprocess
 import sys
 import tempfile
@@ -51,7 +53,29 @@ LIBRARY_LOCK = threading.RLock()
 MVSEP_CONFIG = DATA_ROOT / "mvsep-config.json"
 DATA_ROOT.mkdir(parents=True, exist_ok=True)
 MEDIA.mkdir(exist_ok=True)
-SAFE_NAME = re.compile(r"^[a-f0-9-]{36}\.[a-z0-9]{1,8}$", re.I)
+SAFE_MEDIA_EXTS = (
+    "mp3", "wav", "flac", "m4a", "aac", "ogg", "opus", "wma",
+    "mp4", "mov", "mkv", "webm", "m4v",
+    "png", "jpg", "jpeg", "webp", "gif", "avif",
+)
+SAFE_NAME = re.compile(r"^[a-f0-9-]{36}\.(?:" + "|".join(SAFE_MEDIA_EXTS) + r")$", re.I)
+STATIC_ROOT_FILES = {
+    "index.html", "remote.html", "build-info.js", "build-info.json",
+    "qr-code.js", "lyrics-model.js", "interface-bootstrap.js",
+    "app.js", "auto-sync.js", "vocal-fx.js", "scoring.js", "scoring.css",
+    "microphone-input.js", "phone-microphone.js", "onboarding.js", "onboarding.css",
+    "android-tv.js", "android-tv.css", "menu-shell.js", "menu-shell.css",
+    "menu-pages.js", "menu-pages.css", "stage-shell.js", "stage-shell.css",
+    "stage-celebration.js", "mobile-stage.css",
+}
+STATIC_SUBDIR_EXTS = {
+    "audio": {".js", ".css", ".txt", ".md"},
+    "fonts": {".ttf", ".woff2", ".otf", ".txt"},
+    "branding": {".svg", ".png", ".ico", ".webp"},
+    "sounds": {".mp3", ".wav", ".ogg"},
+}
+HTTPS_SERVER_ACTIVE = False
+HTTPS_SERVER_PORT = 8443
 YOUTUBE_HOSTS = {"youtube.com", "www.youtube.com", "music.youtube.com", "m.youtube.com", "youtu.be"}
 youtube_jobs = {}
 youtube_jobs_lock = threading.Lock()
@@ -60,6 +84,7 @@ video_download_jobs_lock = threading.Lock()
 align_jobs = {}
 align_jobs_lock = threading.Lock()
 REMOTE_TOKEN = secrets.token_urlsafe(24)
+REMOTE_TOKEN_LOCK = threading.Lock()
 remote_requests = {}
 remote_requests_lock = threading.Lock()
 remote_commands = []
@@ -660,7 +685,7 @@ def youtube_mvsep_worker(job_id, video_url, model_id, model_options, source_song
             message = "Não consegui reconhecer esse link do YouTube. Confira o endereço e tente novamente."
         elif "429" in detail or "too many requests" in detail:
             message = "O YouTube limitou as solicitações por enquanto. Aguarde um pouco e tente novamente."
-        elif "mvsep" in detail or youtube_jobs.get(job_id, {}).get("stage") in {"sending", "processing", "receiving", "waiting", "distributing", "merging"}:
+        elif "mvsep" in detail or _job_stage(youtube_jobs, youtube_jobs_lock, job_id) in {"sending", "processing", "receiving", "waiting", "distributing", "merging"}:
             message = f"Falha na MVSep: {safe_mvsep_error(error, token)}"
         else:
             message = "Não foi possível concluir o download ou a separação. Confira a conexão, a chave MVSep e tente novamente."
@@ -772,12 +797,28 @@ def youtube_video_download_worker(job_id, video_url):
                 video_download_jobs[job_id].update({"stage": "error", "message": message, "indeterminate": False})
 
 
+def _job_stage(jobs, lock, job_id):
+    with lock:
+        return jobs.get(job_id, {}).get("stage")
+
+
 def read_library():
     try:
-        data = json.loads(LIBRARY.read_text(encoding="utf-8"))
-        return data if isinstance(data, list) else []
-    except (FileNotFoundError, json.JSONDecodeError):
+        raw = LIBRARY.read_text(encoding="utf-8-sig")
+    except FileNotFoundError:
         return []
+    try:
+        data = json.loads(raw)
+        if not isinstance(data, list):
+            raise json.JSONDecodeError("library root is not a list", raw, 0)
+        return data
+    except json.JSONDecodeError as error:
+        backup = LIBRARY.with_name(f"library.json.corrupt.{int(time.time())}")
+        try:
+            shutil.copy2(LIBRARY, backup)
+        except OSError:
+            pass
+        raise RuntimeError(f"library.json está corrompido. Backup salvo em {backup.name}.") from error
 
 
 def auto_sync_align_worker(job_id: str, song_id: str, plain_lyrics: str, audio_filename: Optional[str] = None):
@@ -883,10 +924,71 @@ class Handler(SimpleHTTPRequestHandler):
         super().__init__(*args, directory=str(ROOT), **kwargs)
 
     def end_headers(self):
+        parsed_path = urlparse(self.path).path.lower()
         # Shell resources can change between private builds of the same version.
-        if urlparse(self.path).path == "/" or urlparse(self.path).path.lower().endswith((".html", ".js", ".css")):
+        if parsed_path == "/" or parsed_path.endswith((".html", ".js", ".css")):
             self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Referrer-Policy", "no-referrer")
+        if parsed_path.startswith("/music/"):
+            self.send_header("Content-Security-Policy", "sandbox; default-src 'none'")
+        elif parsed_path in {"/", "/index.html", "/remote", "/remote/", "/remote.html"}:
+            self.send_header(
+                "Content-Security-Policy",
+                "default-src 'self' data: blob:; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; "
+                "img-src 'self' https: data: blob:; media-src 'self' blob: data:; "
+                "connect-src 'self' https://lrclib.net https://www.mvsep.com https://itunes.apple.com https://coverartarchive.org https://archive.org; "
+                "font-src 'self' data:; worker-src 'self' blob:; frame-ancestors 'none'; object-src 'none'; base-uri 'self'",
+            )
         super().end_headers()
+
+    def _normalized_path(self):
+        raw = urlparse(self.path).path
+        decoded = raw
+        for _ in range(2):
+            next_decoded = unquote(decoded)
+            if next_decoded == decoded:
+                break
+            decoded = next_decoded
+        if "\\" in decoded or "\x00" in decoded or any(ord(ch) < 32 for ch in decoded):
+            return None
+        if ".." in decoded.split("/"):
+            return None
+        normalized = posixpath.normpath(decoded)
+        if decoded.endswith("/") and not normalized.endswith("/"):
+            normalized += "/"
+        if not normalized.startswith("/"):
+            normalized = "/" + normalized
+        return normalized
+
+    def _host_allowed(self, allow_lan=False):
+        raw_host = (self.headers.get("Host") or "").strip()
+        if not raw_host:
+            return True
+        if raw_host.startswith("["):
+            host = raw_host.split("]", 1)[0].lstrip("[")
+        else:
+            host = raw_host.split(":", 1)[0]
+        if host.lower() in {"localhost", "127.0.0.1", "::1"}:
+            return True
+        if allow_lan:
+            lan = get_lan_ipv4()
+            return bool(lan and host == lan)
+        return False
+
+    def _origin_allowed(self, allow_lan=False):
+        origin = (self.headers.get("Origin") or "").strip()
+        if not origin:
+            return True
+        parsed = urlparse(origin)
+        host = (parsed.hostname or "").lower()
+        if host in {"localhost", "127.0.0.1", "::1"}:
+            return True
+        if allow_lan:
+            lan = get_lan_ipv4()
+            return bool(lan and host == lan)
+        return False
 
     def _is_loopback(self):
         try:
@@ -895,16 +997,65 @@ class Handler(SimpleHTTPRequestHandler):
             return False
 
     def _allow_network_route(self):
-        path = urlparse(self.path).path
+        path = self._normalized_path()
+        if path is None:
+            return False
+        is_remote = path in {"/remote", "/remote/"} or path.startswith("/api/remote/")
+        if not self._host_allowed(allow_lan=is_remote):
+            return False
         if self._is_loopback():
             return True
         # The LAN listener exposes only the paired remote page and its API.
-        return path in {"/remote", "/remote/"} or path.startswith("/api/remote/")
+        return is_remote
+
+    def _check_mutation_origin(self, is_remote=False, require_json=False):
+        if not self._origin_allowed(allow_lan=is_remote):
+            self.send_json({"error": "Origem da requisição não permitida."}, 403)
+            return False
+        if require_json and self.headers.get("Origin"):
+            ctype = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+            if ctype != "application/json":
+                self.send_json({"error": "Content-Type inválido. Use application/json."}, 415)
+                return False
+        return True
+
+    def _static_file_for_path(self, path):
+        if path == "/":
+            candidate = ROOT / "index.html"
+            return candidate if candidate.is_file() else None
+        rel = path.lstrip("/")
+        parts = rel.split("/")
+        if len(parts) == 1 and parts[0] in STATIC_ROOT_FILES:
+            candidate = (ROOT / parts[0]).resolve()
+            if candidate.parent == ROOT and candidate.is_file():
+                return candidate
+            return None
+        if len(parts) >= 2 and parts[0] in STATIC_SUBDIR_EXTS and not any(p.startswith(".") for p in parts):
+            candidate = (ROOT / Path(*parts)).resolve()
+            if ROOT in candidate.parents and candidate.is_file() and candidate.suffix.lower() in STATIC_SUBDIR_EXTS[parts[0]]:
+                return candidate
+        return None
+
+    def _serve_static(self, path, head_only=False):
+        file_path = self._static_file_for_path(path)
+        if not file_path:
+            return self.send_error(404)
+        size = file_path.stat().st_size
+        content_type = mimetypes.guess_type(str(file_path))[0] or "application/octet-stream"
+        self.send_response(200)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(size))
+        self.end_headers()
+        if not head_only:
+            with file_path.open("rb") as source:
+                shutil.copyfileobj(source, self.wfile, 256 * 1024)
 
     def _require_remote_token(self):
         supplied = self.headers.get("Authorization", "")
         supplied = supplied.removeprefix("Bearer ") if supplied.startswith("Bearer ") else ""
-        if not supplied or not hmac.compare_digest(supplied, REMOTE_TOKEN):
+        with REMOTE_TOKEN_LOCK:
+            expected = REMOTE_TOKEN
+        if not supplied or not hmac.compare_digest(supplied, expected):
             self.send_json({"error": "Sessão remota inválida. Leia o QR do host novamente."}, 401)
             return False
         return True
@@ -966,13 +1117,17 @@ class Handler(SimpleHTTPRequestHandler):
             if not self._is_loopback():
                 return self.send_error(403)
             address = get_lan_ipv4()
+            with REMOTE_TOKEN_LOCK:
+                current_token = REMOTE_TOKEN
             return self.send_json({
                 "address": address,
-                "token": REMOTE_TOKEN,
-                "url": f"http://{address}:{self.server.server_port}/remote#{REMOTE_TOKEN}" if address else "",
-                "httpsUrl": f"https://{address}:8443/remote#{REMOTE_TOKEN}" if address else ""
+                "token": current_token,
+                "url": f"http://{address}:{self.server.server_port}/remote#{current_token}" if address else "",
+                "httpsUrl": f"https://{address}:{HTTPS_SERVER_PORT}/remote#{current_token}" if (address and HTTPS_SERVER_ACTIVE) else ""
             })
         if path == "/api/remote/webrtc/session":
+            if not (self._is_loopback() or self._require_remote_token()):
+                return
             with webrtc_lock:
                 return self.send_json({
                     "active": webrtc_session["active"],
@@ -1027,6 +1182,8 @@ class Handler(SimpleHTTPRequestHandler):
             if not self._require_remote_token():
                 return
             name = remote_media_match.group(1)
+            if not SAFE_NAME.fullmatch(name):
+                return self.send_error(404)
             file_path = MEDIA / name
             if not file_path.is_file():
                 return self.send_error(404)
@@ -1068,8 +1225,14 @@ class Handler(SimpleHTTPRequestHandler):
         if path == "/api/remote/state":
             if not self._require_remote_token():
                 return
+            address = get_lan_ipv4()
+            with REMOTE_TOKEN_LOCK:
+                current_token = REMOTE_TOKEN
             with remote_state_lock:
-                return self.send_json(dict(remote_state))
+                payload = dict(remote_state)
+            if address and HTTPS_SERVER_ACTIVE:
+                payload["httpsUrl"] = f"https://{address}:{HTTPS_SERVER_PORT}/remote#{current_token}"
+            return self.send_json(payload)
         if path == "/api/remote/microphone":
             if not self._require_remote_token():
                 return
@@ -1148,28 +1311,41 @@ class Handler(SimpleHTTPRequestHandler):
                     self.end_headers()
                     return
                 end = min(end, size - 1)
-            with file_path.open("rb") as media_file:
-                media_file.seek(start)
-                content = media_file.read(end - start + 1)
+            content_length = end - start + 1
             self.send_response(206 if partial else 200)
             self.send_header("Content-Type", mimetypes.guess_type(name)[0] or "application/octet-stream")
-            self.send_header("Content-Length", str(len(content)))
+            self.send_header("Content-Length", str(content_length))
             self.send_header("Accept-Ranges", "bytes")
             if partial:
                 self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
             self.end_headers()
-            return self.wfile.write(content)
-        return super().do_GET()
+            with file_path.open("rb") as media_file:
+                media_file.seek(start)
+                remaining = content_length
+                while remaining > 0:
+                    chunk = media_file.read(min(256 * 1024, remaining))
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
+                    remaining -= len(chunk)
+            return
+        return self._serve_static(path, head_only=False)
 
     def do_PUT(self):
         if not self._allow_network_route():
             return self.send_error(403, "LAN access is limited to the paired remote control")
-        path = unquote(urlparse(self.path).path)
+        path = self._normalized_path()
+        if path is None:
+            return self.send_error(400, "Invalid path")
+        if not self._check_mutation_origin(is_remote=path.startswith("/api/remote/"), require_json=False):
+            return
         transfer_media = re.fullmatch(r"/api/remote/transfers/([a-f0-9-]{36})/media/([a-f0-9-]{36}\.[a-z0-9]{1,8})", path, re.I)
         if transfer_media:
             if not self._require_remote_token():
                 return
             transfer_id, name = transfer_media.groups()
+            if not SAFE_NAME.fullmatch(name):
+                return self.send_json({"error": "Extensão de arquivo não permitida."}, 400)
             try:
                 length = int(self.headers.get("Content-Length", "0"))
                 offset = int(self.headers.get("X-Offset", "-1"))
@@ -1199,24 +1375,37 @@ class Handler(SimpleHTTPRequestHandler):
         name = path.removeprefix("/api/files/")
         if not path.startswith("/api/files/") or not SAFE_NAME.fullmatch(name):
             return self.send_error(400, "Invalid file name")
-        length = int(self.headers.get("Content-Length", "0"))
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+        except ValueError:
+            return self.send_error(400, "Invalid Content-Length")
         if length <= 0 or length > 2 * 1024 * 1024 * 1024:
             return self.send_error(413, "File is empty or exceeds 2 GB")
-        with (MEDIA / name).open("wb") as destination:
-            remaining = length
-            while remaining:
-                chunk = self.rfile.read(min(1024 * 1024, remaining))
-                if not chunk:
-                    return self.send_error(400, "Incomplete upload")
-                destination.write(chunk)
-                remaining -= len(chunk)
+        temp_path = MEDIA / f".{name}.{uuid4().hex}.part"
+        try:
+            with temp_path.open("xb") as destination:
+                remaining = length
+                while remaining:
+                    chunk = self.rfile.read(min(1024 * 1024, remaining))
+                    if not chunk:
+                        return self.send_error(400, "Incomplete upload")
+                    destination.write(chunk)
+                    remaining -= len(chunk)
+            temp_path.replace(MEDIA / name)
+        finally:
+            temp_path.unlink(missing_ok=True)
         self.send_json({"name": name}, 201)
 
     def do_POST(self):
         global REMOTE_TOKEN
         if not self._allow_network_route():
             return self.send_error(403, "LAN access is limited to the paired remote control")
-        parsed_path = urlparse(self.path).path
+        parsed_path = self._normalized_path()
+        if parsed_path is None:
+            return self.send_error(400, "Invalid path")
+        is_remote_route = parsed_path.startswith("/api/remote/")
+        if not self._check_mutation_origin(is_remote=is_remote_route, require_json=not parsed_path.endswith("/inspect")):
+            return
         if parsed_path in {"/api/archives/export", "/api/archives/inspect", "/api/archives/import"}:
             if not self._is_loopback():
                 return self.send_error(403)
@@ -1306,11 +1495,19 @@ class Handler(SimpleHTTPRequestHandler):
                     raise ValueError("Os arquivos da música são inválidos.")
                 if any(entry.get("id") == song["id"] for entry in read_library()):
                     return self.send_json({"error": "Esta música já existe no computador."}, 409)
-                transfer_id = str(uuid4())
-                (REMOTE_INCOMING / transfer_id).mkdir()
                 with remote_transfers_lock:
+                    now = time.time()
+                    stale_ids = [tid for tid, entry in remote_transfers.items()
+                                 if entry["status"] == "uploading" and now - entry["created"] > 600]
+                    for tid in stale_ids:
+                        remote_transfers.pop(tid, None)
+                        shutil.rmtree(REMOTE_INCOMING / tid, ignore_errors=True)
+                    if sum(1 for entry in remote_transfers.values() if entry["status"] == "uploading") >= 4:
+                        return self.send_json({"error": "Aguarde os envios em andamento."}, 429)
+                    transfer_id = str(uuid4())
+                    (REMOTE_INCOMING / transfer_id).mkdir()
                     remote_transfers[transfer_id] = {"id": transfer_id, "song": song, "files": files,
-                                                     "sizes": {}, "status": "uploading", "created": time.time()}
+                                                     "sizes": {}, "status": "uploading", "created": now}
                 return self.send_json({"id": transfer_id, "files": len(files)}, 201)
             except (ValueError, json.JSONDecodeError, OSError) as error:
                 return self.send_json({"error": str(error)}, 400)
@@ -1356,7 +1553,15 @@ class Handler(SimpleHTTPRequestHandler):
                         item["status"] = "rejected"
                         shutil.rmtree(directory, ignore_errors=True)
                         return self.send_json({"id": item["id"], "status": "rejected"})
+                    item["status"] = "saving"
+                try:
                     song = import_remote_transfer(item)
+                except OSError as error:
+                    with remote_transfers_lock:
+                        item["status"] = "error"
+                        item["error"] = f"Não consegui salvar a música: {error}"
+                    return self.send_json({"error": item["error"]}, 500)
+                with remote_transfers_lock:
                     item["status"] = "approved"
                     shutil.rmtree(directory, ignore_errors=True)
                 return self.send_json({"id": item["id"], "status": "approved", "songId": song["id"]})
@@ -1367,22 +1572,33 @@ class Handler(SimpleHTTPRequestHandler):
         if parsed_path == "/api/remote/rotate":
             if not self._is_loopback():
                 return self.send_error(403)
-            REMOTE_TOKEN = secrets.token_urlsafe(24)
+            with REMOTE_TOKEN_LOCK:
+                REMOTE_TOKEN = secrets.token_urlsafe(24)
             remote_microphone.configure({"session": None})
             with remote_commands_lock:
                 remote_commands.clear()
+            with webrtc_lock:
+                webrtc_session.update({"active": False, "offer": None, "answer": None,
+                                       "phone_candidates": [], "host_candidates": [], "offer_id": None, "updated": time.time()})
             return self.send_json({"rotated": True})
         if parsed_path == "/api/remote/webrtc/offer":
             if not self._require_remote_token():
                 return
             try:
-                body = self._read_remote_json()
+                body = self._read_remote_json(64 * 1024)
+                raw_candidates = body.get("candidates", [])
+                if not isinstance(raw_candidates, list):
+                    raise ValueError("Lista de candidatos inválida.")
+                candidates = [c for c in raw_candidates[:64] if isinstance(c, dict)]
                 with webrtc_lock:
+                    is_live = webrtc_session["active"] and (time.time() - webrtc_session["updated"] < 15.0)
+                    if is_live and body.get("takeover") is not True and body.get("previousOfferId") != webrtc_session.get("offer_id"):
+                        return self.send_json({"error": "Outro celular está usando o microfone ao vivo no momento."}, 409)
                     webrtc_session["active"] = True
                     webrtc_session["offer"] = body.get("offer")
                     webrtc_session["answer"] = None
                     webrtc_session["host_candidates"] = []
-                    webrtc_session["phone_candidates"] = body.get("candidates", [])
+                    webrtc_session["phone_candidates"] = candidates
                     webrtc_session["offer_id"] = str(uuid4())
                     webrtc_session["updated"] = time.time()
                 return self.send_json({"ok": True, "offerId": webrtc_session["offer_id"]})
@@ -1392,32 +1608,55 @@ class Handler(SimpleHTTPRequestHandler):
             if not self._is_loopback():
                 return self.send_error(403)
             try:
-                body = self._read_remote_json()
+                body = self._read_remote_json(64 * 1024)
                 with webrtc_lock:
+                    offer_id = body.get("offerId")
+                    if offer_id and offer_id != webrtc_session.get("offer_id"):
+                        return self.send_json({"error": "Oferta WebRTC desatualizada."}, 409)
                     webrtc_session["answer"] = body.get("answer")
                     if "candidates" in body:
-                        webrtc_session["host_candidates"].extend(body.get("candidates", []))
+                        raw_candidates = body.get("candidates", [])
+                        if not isinstance(raw_candidates, list):
+                            raise ValueError("Lista de candidatos inválida.")
+                        room = max(0, 64 - len(webrtc_session["host_candidates"]))
+                        webrtc_session["host_candidates"].extend(c for c in raw_candidates[:room] if isinstance(c, dict))
                     webrtc_session["updated"] = time.time()
                 return self.send_json({"ok": True})
             except Exception as e:
                 return self.send_json({"error": str(e)}, 400)
         if parsed_path == "/api/remote/webrtc/candidate":
+            if not (self._is_loopback() or self._require_remote_token()):
+                return
             try:
-                body = self._read_remote_json()
+                body = self._read_remote_json(16 * 1024)
                 role = body.get("role", "phone")
                 candidate = body.get("candidate")
-                if candidate:
-                    with webrtc_lock:
-                        if role == "phone":
-                            webrtc_session["phone_candidates"].append(candidate)
-                        else:
-                            webrtc_session["host_candidates"].append(candidate)
-                        webrtc_session["updated"] = time.time()
+                offer_id = body.get("offerId")
+                if role not in {"phone", "host"} or not isinstance(candidate, dict):
+                    raise ValueError("Candidato ICE inválido.")
+                with webrtc_lock:
+                    if offer_id and offer_id != webrtc_session.get("offer_id"):
+                        return self.send_json({"ok": True, "ignored": True})
+                    target = webrtc_session["phone_candidates"] if role == "phone" else webrtc_session["host_candidates"]
+                    if len(target) >= 64:
+                        return self.send_json({"error": "Limite de candidatos ICE atingido."}, 429)
+                    target.append(candidate)
+                    webrtc_session["updated"] = time.time()
                 return self.send_json({"ok": True})
             except Exception as e:
                 return self.send_json({"error": str(e)}, 400)
         if parsed_path == "/api/remote/webrtc/reset":
+            if not (self._is_loopback() or self._require_remote_token()):
+                return
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+                body = json.loads(self.rfile.read(length)) if 0 < length <= 4096 else {}
+            except (ValueError, json.JSONDecodeError):
+                body = {}
+            offer_id = body.get("offerId") if isinstance(body, dict) else None
             with webrtc_lock:
+                if not self._is_loopback() and offer_id and offer_id != webrtc_session.get("offer_id"):
+                    return self.send_json({"ok": True, "ignored": True})
                 webrtc_session["active"] = False
                 webrtc_session["offer"] = None
                 webrtc_session["answer"] = None
@@ -1633,33 +1872,51 @@ class Handler(SimpleHTTPRequestHandler):
             return self.send_error(404)
         try:
             length = int(self.headers.get("Content-Length", "0"))
+            if length <= 0 or length > 10 * 1024 * 1024:
+                raise ValueError("Payload da biblioteca inválido ou grande demais.")
             item = json.loads(self.rfile.read(length))
-            if not isinstance(item, dict) or not item.get("id"):
+            song_id = item.get("id") if isinstance(item, dict) else None
+            if not isinstance(song_id, str) or not re.fullmatch(r"[a-zA-Z0-9_-]{1,80}", song_id):
                 raise ValueError("Invalid song metadata")
+            for media_key in REMOTE_MEDIA_FIELDS:
+                val = item.get(media_key)
+                if val is not None and val != "" and (not isinstance(val, str) or not SAFE_NAME.fullmatch(val)):
+                    raise ValueError(f"Invalid media filename for {media_key}")
             with LIBRARY_LOCK:
                 library = read_library()
-                previous = next((song for song in library if song.get("id") == item["id"]), None)
-                library = [song for song in library if song.get("id") != item["id"]]
+                previous = next((song for song in library if song.get("id") == song_id), None)
+                library = [song for song in library if song.get("id") != song_id]
                 library.append(item)
+                if LIBRARY.is_file():
+                    shutil.copy2(LIBRARY, LIBRARY.with_suffix(".json.bak"))
                 temp = LIBRARY.with_suffix(".json.tmp")
                 temp.write_text(json.dumps(library, ensure_ascii=False, indent=2), encoding="utf-8")
                 temp.replace(LIBRARY)
-            if previous:
-                retained = {item.get(key) for key in ("source", "inst", "lead", "back", "cover", "background", "backgroundVideo")}
-                for key in ("source", "inst", "lead", "back", "cover", "background", "backgroundVideo"):
-                    old_name = previous.get(key)
-                    if old_name and old_name not in retained and SAFE_NAME.fullmatch(old_name):
-                        try:
-                            (MEDIA / old_name).unlink()
-                        except FileNotFoundError:
-                            pass
+                if previous:
+                    still_used = {
+                        song.get(key)
+                        for song in library
+                        for key in REMOTE_MEDIA_FIELDS
+                        if song.get(key)
+                    }
+                    for key in REMOTE_MEDIA_FIELDS:
+                        old_name = previous.get(key)
+                        if old_name and old_name not in still_used and SAFE_NAME.fullmatch(old_name):
+                            try:
+                                (MEDIA / old_name).unlink()
+                            except FileNotFoundError:
+                                pass
             self.send_json(item, 201)
         except (ValueError, json.JSONDecodeError) as error:
             self.send_error(400, str(error))
+        except RuntimeError as error:
+            self.send_json({"error": str(error)}, 500)
 
     def do_DELETE(self):
         if not self._allow_network_route():
             return self.send_error(403, "LAN access is limited to the paired remote control")
+        if not self._check_mutation_origin(is_remote=False, require_json=False):
+            return
         match = re.fullmatch(r"/api/library/([a-f0-9-]{36})", urlparse(self.path).path, re.I)
         if not match:
             return self.send_error(400)
@@ -1668,23 +1925,36 @@ class Handler(SimpleHTTPRequestHandler):
             library = read_library()
             removed = [song for song in library if song.get("id") == song_id]
             library = [song for song in library if song.get("id") != song_id]
+            if LIBRARY.is_file():
+                shutil.copy2(LIBRARY, LIBRARY.with_suffix(".json.bak"))
             temp = LIBRARY.with_suffix(".json.tmp")
             temp.write_text(json.dumps(library, ensure_ascii=False, indent=2), encoding="utf-8")
             temp.replace(LIBRARY)
-        for song in removed:
-            for key in ("source", "inst", "lead", "back", "cover", "background", "backgroundVideo"):
-                name = song.get(key)
-                if name and SAFE_NAME.fullmatch(name):
-                    try:
-                        (MEDIA / name).unlink()
-                    except FileNotFoundError:
-                        pass
+            still_used = {
+                song.get(key)
+                for song in library
+                for key in REMOTE_MEDIA_FIELDS
+                if song.get(key)
+            }
+            for song in removed:
+                for key in REMOTE_MEDIA_FIELDS:
+                    name = song.get(key)
+                    if name and name not in still_used and SAFE_NAME.fullmatch(name):
+                        try:
+                            (MEDIA / name).unlink()
+                        except FileNotFoundError:
+                            pass
         self.send_json({"deleted": song_id})
 
     def do_HEAD(self):
         if not self._allow_network_route():
             return self.send_error(403, "LAN access is limited to the paired remote control")
-        return super().do_HEAD()
+        path = self._normalized_path()
+        if path is None:
+            return self.send_error(400)
+        if path in {"/remote", "/remote/"}:
+            return self._serve_static("/remote.html", head_only=True)
+        return self._serve_static(path, head_only=True)
 
 
 def watch_desktop_parent(httpd):
@@ -1723,25 +1993,50 @@ def watch_desktop_parent(httpd):
     threading.Thread(target=watch, name="desktop-parent-watch", daemon=True).start()
 
 
+class PerConnectionTLSHTTPServer(ThreadingHTTPServer):
+    """Wrap accepted client sockets in worker threads with a handshake timeout."""
+
+    def __init__(self, server_address, RequestHandlerClass, ssl_context):
+        self._ssl_context = ssl_context
+        super().__init__(server_address, RequestHandlerClass)
+
+    def process_request_thread(self, request, client_address):
+        try:
+            request.settimeout(5.0)
+            tls_conn = self._ssl_context.wrap_socket(request, server_side=True)
+            tls_conn.settimeout(30.0)
+        except OSError:
+            try:
+                request.close()
+            except OSError:
+                pass
+            return
+        super().process_request_thread(tls_conn, client_address)
+
+
 def start_https_server_thread(bind_host: str, https_port: int = 8443):
+    global HTTPS_SERVER_ACTIVE, HTTPS_SERVER_PORT
     cert_path = ROOT / "cert.pem"
     key_path = ROOT / "key.pem"
     if not (cert_path.is_file() and key_path.is_file()):
+        HTTPS_SERVER_ACTIVE = False
         return None
     try:
-        import ssl
         ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ctx.minimum_version = ssl.TLSVersion.TLSv1_2
         ctx.load_cert_chain(str(cert_path), str(key_path))
-        httpsd = ThreadingHTTPServer((bind_host, https_port), Handler)
-        httpsd.socket = ctx.wrap_socket(httpsd.socket, server_side=True)
+        httpsd = PerConnectionTLSHTTPServer((bind_host, https_port), Handler, ctx)
         t = threading.Thread(target=httpsd.serve_forever, daemon=True, name="https-server")
         t.start()
+        HTTPS_SERVER_ACTIVE = True
+        HTTPS_SERVER_PORT = https_port
         lan = get_lan_ipv4()
         if lan:
-            print(f"VoxStage HTTPS (Microfone Celular Seguro) em https://{lan}:{https_port}/remote")
+            print(f"VoxStage HTTPS (Microfone Celular Seguro) em https://{lan}:{https_port}/remote", flush=True)
         return httpsd
     except Exception as e:
-        logger.warning("HTTPS server opcional não iniciado: %s", e)
+        HTTPS_SERVER_ACTIVE = False
+        print(f"HTTPS server opcional não iniciado: {e}", flush=True)
         return None
 
 
@@ -1753,12 +2048,20 @@ if __name__ == "__main__":
         port = 8000
     address = (host, port)
     lan_url = f"http://{get_lan_ipv4()}:{port}/remote" if host in {"0.0.0.0", ""} else ""
-    print(f"VoxStage em http://localhost:{port}" + (f" (celular na mesma rede: {lan_url})" if lan_url else ""))
-    start_https_server_thread(host, 8443)
+    print(f"VoxStage em http://localhost:{port}" + (f" (celular na mesma rede: {lan_url})" if lan_url else ""), flush=True)
+    httpsd = start_https_server_thread(host, 8443)
     try:
         with ThreadingHTTPServer(address, Handler) as httpd:
             watch_desktop_parent(httpd)
             httpd.serve_forever()
     except OSError as error:
-        print(f"Não foi possível iniciar em {address[0]}:{address[1]}: {error}")
-        input("Pressione Enter para fechar...")
+        print(f"Não foi possível iniciar em {address[0]}:{address[1]}: {error}", flush=True)
+        if sys.stdin and sys.stdin.isatty():
+            try:
+                input("Pressione Enter para fechar...")
+            except EOFError:
+                pass
+    finally:
+        if httpsd is not None:
+            httpsd.shutdown()
+            httpsd.server_close()

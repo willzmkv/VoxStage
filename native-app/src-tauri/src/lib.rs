@@ -333,11 +333,17 @@ fn mobile_mvsep_remove_config(app: AppHandle) -> Result<Value, String> {
 }
 
 fn mvsep_client() -> Result<reqwest::Client, String> {
-    network_client_builder()
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    if let Some(client) = CLIENT.get() {
+        return Ok(client.clone());
+    }
+    let client = network_client_builder()
         .no_proxy()
         .user_agent("VoxStage/2.1.0")
         .timeout(Duration::from_secs(120))
-        .build().map_err(|error| format!("Não consegui iniciar a conexão MVSep: {error}"))
+        .build().map_err(|error| format!("Não consegui iniciar a conexão MVSep: {error}"))?;
+    let _ = CLIENT.set(client.clone());
+    Ok(client)
 }
 
 fn mvsep_network_error(error: reqwest::Error) -> String {
@@ -421,9 +427,10 @@ fn mvsep_role(label: &str) -> &'static str {
     let normalized = label.to_lowercase().chars().filter(|c| c.is_ascii_alphabetic()).collect::<String>();
     if normalized.contains("vocalsfull") { "ignore" }
     else if normalized.contains("instrumentalonly") || normalized.contains("instrumonly") { "inst" }
+    else if normalized.contains("vocalslead") || normalized.contains("lead") { "lead" }
     else if normalized.contains("vocalsback") || normalized.contains("backing") || (normalized.contains("back") && !normalized.contains("instrum")) { "back" }
-    else if normalized.contains("vocalslead") || normalized.contains("lead") || (normalized.contains("vocal") && !normalized.contains("instrum")) { "lead" }
     else if normalized == "instrumental" || normalized == "instrum" || normalized == "music" || normalized == "other" { "inst" }
+    else if normalized.contains("vocal") && !normalized.contains("back") && !normalized.contains("instrum") { "lead" }
     else { "ignore" }
 }
 
@@ -551,8 +558,13 @@ async fn mobile_mvsep_submit_youtube(app: AppHandle, url: String, title: String,
         .text("sep_type", model_id.to_string())
         .text("output_format", "0");
     for (key, value) in options { form = form.text(key, value.as_str().unwrap_or("").to_string()); }
-    form = form.file("audiofile", &audio_path).await
-        .map_err(|error| format!("Não consegui preparar o arquivo para a MVSep: {error}"))?;
+    form = match form.file("audiofile", &audio_path).await {
+        Ok(form) => form,
+        Err(error) => {
+            if delete_source { let _ = fs::remove_file(&audio_path); }
+            return Err(format!("Não consegui preparar o arquivo para a MVSep: {error}"));
+        }
+    };
     let response = mvsep_client()?.post("https://www.mvsep.com/api/separation/create")
         .timeout(Duration::from_secs(600)).multipart(form).send().await;
     if delete_source { let _ = fs::remove_file(&audio_path); }
@@ -899,10 +911,16 @@ async fn send_pc_remote_json(
 }
 
 fn pc_remote_client() -> Result<reqwest::Client, String> {
-    network_client_builder()
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    if let Some(client) = CLIENT.get() {
+        return Ok(client.clone());
+    }
+    let client = network_client_builder()
         .timeout(Duration::from_secs(12))
         .build()
-        .map_err(|error| error.to_string())
+        .map_err(|error| error.to_string())?;
+    let _ = CLIENT.set(client.clone());
+    Ok(client)
 }
 
 #[tauri::command]
@@ -979,7 +997,7 @@ async fn mobile_remote_request(
         Some(id)
     } else { song_id };
     let payload = json!({"title": title, "artist": artist, "songId": resolved_id});
-    send_pc_remote_json(&pc_remote_client()?, &base, token, "/api/remote/request", Some(payload)).await
+    send_pc_remote_json(&client, &base, token, "/api/remote/request", Some(payload)).await
 }
 
 #[tauri::command]
@@ -1217,6 +1235,7 @@ fn start_packaged_backend(app: &tauri::App) -> Result<Child, Box<dyn std::error:
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    #[cfg(mobile)]
     let builder = tauri::Builder::default().invoke_handler(tauri::generate_handler![
         is_debug_build,
         mobile_get_music_dir,
@@ -1249,6 +1268,11 @@ pub fn run() {
         mobile_mvsep_start_youtube,
         mobile_mvsep_start_song,
         mobile_mvsep_youtube_status
+    ]);
+
+    #[cfg(not(mobile))]
+    let builder = tauri::Builder::default().invoke_handler(tauri::generate_handler![
+        is_debug_build
     ]);
 
     #[cfg(not(mobile))]

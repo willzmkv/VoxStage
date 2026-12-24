@@ -3,5 +3,12 @@
   "identifier": "default",
   "description": "VoxStage desktop window capabilities",
   "windows": ["main"],
-  "permissions": ["core:default"]
+  "remote": {
+    "urls": ["http://127.0.0.1:8000/*"]
+  },
+  "permissions": [
+    "core:default",
+    "core:window:allow-is-fullscreen",
+    "core:window:allow-set-fullscreen"
+  ]
 }

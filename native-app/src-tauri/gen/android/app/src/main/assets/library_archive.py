@@ -33,13 +33,24 @@ PROCESSING_KEYS = {
     "seekStepSeconds", "themeCustomColor", "voice2Color", "voicesOverlapGradient", "useCoverTheme", "tvShowCover",
 }
 SCORE_KEYS = {"reference", "tolerance", "acceptOctave", "noiseDb", "offsetMs", "overlay", "laneLyrics"}
+ALLOWED_MEDIA_EXTS = {
+    ".mp3", ".wav", ".flac", ".m4a", ".aac", ".ogg", ".opus", ".wma",
+    ".mp4", ".mov", ".mkv", ".webm", ".m4v",
+    ".png", ".jpg", ".jpeg", ".webp", ".gif", ".avif",
+}
 MEDIA_NAME = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,179}")
 MAX_MANIFEST = 32 * 1024 * 1024
 MAX_PACKAGE = 128 * 1024**3
 
 
 def safe_name(name):
-    return isinstance(name, str) and bool(MEDIA_NAME.fullmatch(name)) and ".." not in name
+    if not isinstance(name, str) or not MEDIA_NAME.fullmatch(name) or ".." in name:
+        return False
+    return Path(name).suffix.lower() in ALLOWED_MEDIA_EXTS
+
+
+def safe_archive_name(name):
+    return isinstance(name, str) and bool(MEDIA_NAME.fullmatch(name)) and ".." not in name and name.lower().endswith(".zip")
 
 
 def package_path(data_dir, package_id):
@@ -242,11 +253,18 @@ def import_package(data_dir, package_id, replace_existing=False):
                 target_name = str(uuid4()) + Path(name).suffix.lower()
                 target = Path(staging) / target_name
                 digest = hashlib.sha256()
+                expected_bytes = int(item["bytes"])
+                if expected_bytes < 0 or expected_bytes > MAX_PACKAGE:
+                    raise ValueError("Tamanho de arquivo inválido no pacote.")
+                written = 0
                 with zipped.open("media/" + name) as source, target.open("xb") as output:
                     while chunk := source.read(1024 * 1024):
+                        written += len(chunk)
+                        if written > expected_bytes or written > MAX_PACKAGE:
+                            raise ValueError("Um arquivo do pacote excede o tamanho declarado. A biblioteca não foi alterada.")
                         digest.update(chunk)
                         output.write(chunk)
-                if digest.hexdigest() != item["sha256"]:
+                if written != expected_bytes or digest.hexdigest() != item["sha256"]:
                     raise ValueError("Um arquivo do pacote está corrompido. A biblioteca não foi alterada.")
                 renamed[name] = target_name
             imported = []
@@ -264,10 +282,13 @@ def import_package(data_dir, package_id, replace_existing=False):
                 created.append(destination)
             updated_ids = {song["id"] for song in imported}
             merged = [song for song in library if song.get("id") not in updated_ids] + imported
+            library_file = data_dir / "library.json"
+            if library_file.is_file():
+                shutil.copy2(library_file, data_dir / "library.json.bak")
             temporary = data_dir / "library.archive.tmp"
             try:
                 temporary.write_text(json.dumps(merged, ensure_ascii=False, indent=2), encoding="utf-8")
-                os.replace(temporary, data_dir / "library.json")
+                os.replace(temporary, library_file)
             finally:
                 temporary.unlink(missing_ok=True)
     except Exception as error:
@@ -295,7 +316,7 @@ def bridge_json(action, payload):
             result = export_library(data_dir, request.get("songId"), request.get("preferences"), request.get("appVersion", ""))
         elif action == "inspect":
             name = request.get("name", "")
-            if not safe_name(name) or not name.endswith(".zip"):
+            if not safe_archive_name(name):
                 raise ValueError("Arquivo de importação inválido.")
             incoming = data_dir / "music" / name
             if not incoming.is_file() or incoming.is_symlink():

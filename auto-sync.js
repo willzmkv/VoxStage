@@ -980,16 +980,18 @@
         }
 
         // Render visual progress bar directly into manual sync card
+        const escapeSyncHtml = (value = '') => String(value).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
         const setInlineProgress = (msg, pct) => {
+          const safePct = Math.max(0, Math.min(100, Number(pct) || 0));
           if (statusEl) {
             statusEl.innerHTML = `
               <div class="vox-sync-progress-box" style="margin:4px 0;text-align:left;">
                 <div class="vox-sync-progress-header">
-                  <span class="vox-sync-progress-status">${msg}</span>
-                  <span class="vox-sync-progress-percent">${pct}%</span>
+                  <span class="vox-sync-progress-status">${escapeSyncHtml(msg)}</span>
+                  <span class="vox-sync-progress-percent">${safePct}%</span>
                 </div>
                 <div class="vox-sync-progress-track">
-                  <div class="vox-sync-progress-bar" style="width:${pct}%;"></div>
+                  <div class="vox-sync-progress-bar" style="width:${safePct}%;"></div>
                 </div>
               </div>
             `;

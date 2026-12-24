@@ -17,6 +17,33 @@ struct Host {
 static HOST: OnceLock<Mutex<Option<Host>>> = OnceLock::new();
 fn storage() -> &'static Mutex<Option<Host>> { HOST.get_or_init(|| Mutex::new(None)) }
 fn new_token() -> String { uuid::Uuid::new_v4().simple().to_string() }
+fn tokens_equal(supplied: &str, expected: &str) -> bool {
+    let a = supplied.as_bytes();
+    let b = expected.as_bytes();
+    if a.len() != b.len() || a.is_empty() { return false; }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) { diff |= x ^ y; }
+    diff == 0
+}
+const ALLOWED_SONG_FIELDS: [&str; 37] = [
+    "id", "title", "artist", "created", "favorite", "hidden", "separationStatus", "separationEngine",
+    "source", "inst", "lead", "back", "cover", "background", "backgroundVideo",
+    "syncedLyrics", "plainLyrics", "lyricTrack", "lyricArtist", "lyricProvider", "wordTimings",
+    "parallelWordTimings", "parallelLineStarts", "wordByWordEnabled", "vocalSilenceEnds",
+    "manualVocalSilences", "lyricLineEnds", "backingSyncedLyrics", "backingPlainLyrics",
+    "backingWordTimings", "backingLineEnds", "backingWordByWordEnabled", "backingLyricAdjustments",
+    "backingLyricProvider", "profanityWords", "profanityMarks", "profanityCues",
+];
+fn allowed_host_header(raw: &str, lan_ip: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() { return false; }
+    let host = if trimmed.starts_with('[') {
+        trimmed.split(']').next().unwrap_or_default().trim_start_matches('[')
+    } else {
+        trimmed.split(':').next().unwrap_or_default()
+    };
+    host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host == "::1" || (!lan_ip.is_empty() && host == lan_ip)
+}
 fn library(host: &Host) -> Vec<Value> {
     fs::read(&host.library_path).ok().and_then(|bytes| serde_json::from_slice::<Vec<Value>>(&bytes).ok()).unwrap_or_default()
         .into_iter().filter(|song| song["hidden"] != true).collect()
@@ -61,7 +88,15 @@ fn create_transfer(host: &mut Host, body: Value) -> Result<Value, String> {
     if host.transfers.values().filter(|item| item["status"] == "uploading").count() >= 4 {
         return Err("Aguarde os envios em andamento.".into());
     }
-    let mut song = body["song"].clone();
+    let raw_song = &body["song"];
+    if !raw_song.is_object() { return Err("Música inválida.".into()); }
+    let mut song = serde_json::Map::new();
+    for (key, val) in raw_song.as_object().unwrap() {
+        if ALLOWED_SONG_FIELDS.contains(&key.as_str()) || matches!(key.as_str(), "lyricAdjustments" | "lyricVoices" | "parallelSyncedLyrics" | "parallelPlainLyrics" | "parallelLineEnds") {
+            song.insert(key.clone(), val.clone());
+        }
+    }
+    let mut song = Value::Object(song);
     let song_id = song["id"].as_str().ok_or("Música sem identificador.")?;
     uuid::Uuid::parse_str(song_id).map_err(|_| "Identificador de música inválido.")?;
     if !song.is_object() || short_text(&song,"title").trim().is_empty() { return Err("Música sem título.".into()); }
@@ -159,7 +194,7 @@ fn public_api(host: &mut Host, path: &str, method: &str, body: Value) -> (u16, V
         ("GET", "/api/remote/library") => (200, json!(library(host))),
         ("POST", "/api/remote/transfers") => match create_transfer(host,body) { Ok(item)=>(200,item),Err(error)=>(400,json!({"error":error})) },
         ("POST", _) if path.starts_with("/api/remote/transfers/") && path.ends_with("/ready") => {
-            let id = path.trim_start_matches("/api/remote/transfers/").trim_end_matches("/ready");
+            let id = path.strip_prefix("/api/remote/transfers/").and_then(|rest| rest.strip_suffix("/ready")).unwrap_or_default();
             match finish_transfer(host,id) { Ok(item)=>(200,item),Err(error)=>(400,json!({"error":error})) }
         },
         ("GET", _) if path.starts_with("/api/remote/transfers/") => host.transfers.get(path.trim_start_matches("/api/remote/transfers/"))
@@ -187,11 +222,13 @@ fn public_api(host: &mut Host, path: &str, method: &str, body: Value) -> (u16, V
             if found.is_none() && host.requests.iter().filter(|item| item["status"] == "pending").count() >= 40 { return (429,json!({"error":"Muitos pedidos pendentes."})); }
             let (title,artist) = if let Some(song) = found.as_ref() { (short_text(song,"title"),short_text(song,"artist")) } else { (short_text(&body,"title"),short_text(&body,"artist")) };
             if title.trim().is_empty() { return (400,json!({"error":"Digite o nome da música."})); }
-            let item = json!({"id":new_token(),"songId":if song_id.is_empty(){Value::Null}else{json!(song_id)},"title":title,"artist":artist,"status":if found.is_some(){"approved"}else{"pending"}});
+            let singer_name = short_text(&body,"singerName");
+            let singer_name = if singer_name.trim().is_empty() { "Convidado".to_string() } else { singer_name.trim().to_string() };
+            let item = json!({"id":new_token(),"songId":if song_id.is_empty(){Value::Null}else{json!(song_id)},"title":title,"artist":artist,"singerName":singer_name,"status":if found.is_some(){"approved"}else{"pending"}});
             if let Some(song) = found.as_ref() {
                 let id = song["id"].as_str().unwrap_or_default();
                 if host.commands.len() >= 50 { host.commands.remove(0); }
-                host.commands.push(json!({"action":"queue","songId":id}));
+                host.commands.push(json!({"action":"queue","songId":id,"singerName":singer_name}));
             }
             if host.requests.len() >= 100 { if let Some(index) = host.requests.iter().position(|item| item["status"] != "pending") { host.requests.remove(index); } }
             host.requests.push(item.clone()); (200,item)
@@ -219,15 +256,17 @@ pub fn mobile_tv_host_api(app: AppHandle, path: String, method: String, body: Op
         ("GET","/api/remote/requests") => Ok(json!(host.requests)),
         ("GET","/api/remote/transfers") => Ok(json!([])),
         ("POST",_) if path.starts_with("/api/remote/requests/") && path.ends_with("/decision") => {
-            let id = path.trim_start_matches("/api/remote/requests/").trim_end_matches("/decision");
+            let id = path.strip_prefix("/api/remote/requests/").and_then(|rest| rest.strip_suffix("/decision")).unwrap_or_default();
             let decision = body.unwrap_or(json!({}))["decision"].as_str().unwrap_or_default().to_owned();
             if !matches!(decision.as_str(),"approve"|"reject") { return Err("Decisão inválida.".into()); }
             let index = host.requests.iter().position(|item| item["id"] == id).ok_or("Pedido não encontrado.")?;
             if host.requests[index]["status"] != "pending" { return Ok(host.requests[index].clone()); }
             let song_id = host.requests[index]["songId"].as_str().unwrap_or_default().to_owned();
+            let singer_name = host.requests[index]["singerName"].as_str().unwrap_or("Convidado").to_owned();
             if decision == "approve" && !song_id.is_empty() {
                 if !library(host).iter().any(|song| song["id"] == song_id) { return Err("A música foi ocultada ou removida.".into()); }
-                host.commands.push(json!({"action":"play","songId":song_id}));
+                if host.commands.len() >= 50 { host.commands.remove(0); }
+                host.commands.push(json!({"action":"queue","songId":song_id,"singerName":singer_name}));
             }
             host.requests[index]["status"] = json!(if decision == "approve" {"approved"} else {"rejected"});
             Ok(host.requests[index].clone())
@@ -254,22 +293,26 @@ fn serve(mut stream: TcpStream) {
     let mut lines = header.lines(); let request = lines.next().unwrap_or_default();
     let mut parts = request.split_whitespace(); let method = parts.next().unwrap_or_default();
     let path = parts.next().unwrap_or_default().split('?').next().unwrap_or_default();
-    let mut auth = ""; let mut length = 0usize;
+    let mut auth = ""; let mut host_hdr = ""; let mut length = 0usize;
     let mut offset = None; let mut total = None;
     let upload = method == "PUT" && path.starts_with("/api/remote/transfers/") && path.contains("/media/");
     for line in lines { if let Some((key,value)) = line.split_once(':') {
         if key.eq_ignore_ascii_case("authorization") { auth = value.trim().strip_prefix("Bearer ").unwrap_or_default(); }
-        if key.eq_ignore_ascii_case("content-length") { length = match value.trim().parse::<usize>() { Ok(n) if n <= 1024*1024 => n,_=>return }; }
+        if key.eq_ignore_ascii_case("host") { host_hdr = value.trim(); }
+        if key.eq_ignore_ascii_case("content-length") { length = match value.trim().parse::<usize>() { Ok(n) if n <= 1024*1024 => n,_=>{reply(&mut stream,413,"application/json",b"{\"error\":\"Payload too large\"}");return;} }; }
         if key.eq_ignore_ascii_case("x-offset") { offset = value.trim().parse::<u64>().ok(); }
         if key.eq_ignore_ascii_case("x-total") { total = value.trim().parse::<u64>().ok(); }
-        if key.eq_ignore_ascii_case("transfer-encoding") { return; }
+        if key.eq_ignore_ascii_case("transfer-encoding") { reply(&mut stream,400,"application/json",b"{\"error\":\"Unsupported transfer encoding\"}"); return; }
     } }
     if method == "GET" && matches!(path,"/remote"|"/remote/"|"/") {
+        let lan_ip = storage().lock().ok().and_then(|g| g.as_ref().map(|h| h.address.clone())).unwrap_or_default();
+        if !host_hdr.is_empty() && !allowed_host_header(host_hdr, &lan_ip) { reply(&mut stream,403,"application/json",b"{\"error\":\"Invalid host\"}"); return; }
         reply(&mut stream,200,"text/html; charset=utf-8",include_bytes!("../../web-dist/remote.html")); return;
     }
     let Ok(mut guard) = storage().lock() else { return; };
     let Some(host) = guard.as_mut() else { return; };
-    if auth != host.token { reply(&mut stream,401,"application/json",b"{\"error\":\"Sessao remota expirada. Leia outro QR.\"}"); return; }
+    if !allowed_host_header(host_hdr, &host.address) { reply(&mut stream,403,"application/json",b"{\"error\":\"Invalid host\"}"); return; }
+    if !tokens_equal(auth, &host.token) { reply(&mut stream,401,"application/json",b"{\"error\":\"Sessao remota expirada. Leia outro QR.\"}"); return; }
     // Do not hold the shared host mutex while waiting for a request body.
     let session = host.token.clone(); drop(guard);
     while bytes.len() < end+length {

@@ -600,22 +600,30 @@
     }
     requestAnimationFrame(animateOdo);
 
-    // Synchronize score to mobile remotes via API
+    // Synchronize score to mobile remotes via API (supports desktop + Android TV bridge)
     try {
-      void fetch('/api/remote/state', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          lastScore: {
-            singer: singerName,
-            title: song?.title || '',
-            points,
-            accuracy,
-            tier,
-            stars: starCount
-          }
-        })
-      }).catch(() => {});
+      const scorePayload = {
+        lastScore: {
+          singer: singerName,
+          title: song?.title || '',
+          points,
+          accuracy,
+          tier,
+          stars: starCount
+        }
+      };
+      const req = typeof api === 'function'
+        ? api('/api/remote/state', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(scorePayload)
+          })
+        : fetch('/api/remote/state', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(scorePayload)
+          });
+      void Promise.resolve(req).catch(() => {});
     } catch {}
 
     return new Promise(resolve => {
