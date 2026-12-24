@@ -199,7 +199,7 @@ def mvsep_models(force_refresh=False):
             return _mvsep_models_cache["models"]
         request = Request(
             "https://www.mvsep.com/api/app/algorithms?scopes=single_upload",
-            headers={"User-Agent": "VoxStage/0.1", "Accept": "application/json"},
+            headers={"User-Agent": "VoxStage/2.1.0", "Accept": "application/json"},
         )
         with mvsep_urlopen(request, timeout=20) as response:
             payload = json.loads(response.read(5 * 1024 * 1024))
@@ -539,10 +539,6 @@ def youtube_mvsep_worker(job_id, video_url, model_id, model_options, source_song
                     raise ValueError("O arquivo de origem não está mais na pasta music.")
                 info = {"title": song.get("title"), "artist": song.get("artist")}
             else:
-                try:
-                    import yt_dlp
-                except ImportError as error:
-                    raise RuntimeError("O yt-dlp ainda não está instalado. Instale as dependências listadas em requirements-youtube.txt.") from error
                 def download_progress(status):
                     if status.get("status") != "downloading":
                         return
@@ -552,10 +548,17 @@ def youtube_mvsep_worker(job_id, video_url, model_id, model_options, source_song
                         if job_id in youtube_jobs:
                             youtube_jobs[job_id].update({"progress": min(18, 2 + int(16 * progress)) if progress is not None else 8, "indeterminate": progress is None, "message": "Baixando o áudio do YouTube…"})
 
-                options = {"format": "bestaudio[ext=m4a]/bestaudio/best", "outtmpl": str(Path(temp_dir) / "source.%(ext)s"), "noplaylist": True, "quiet": True, "no_warnings": True, "max_filesize": 512 * 1024 * 1024, "progress_hooks": [download_progress], "proxy": "", **youtube_js_runtime_options()}
-                with yt_dlp.YoutubeDL(options) as downloader:
-                    info = youtube_access.run(None, lambda: downloader.extract_info(video_url, download=True))
-                    audio_path = Path(downloader.prepare_filename(info))
+                def _download_audio():
+                    try:
+                        import yt_dlp
+                    except ImportError as error:
+                        raise RuntimeError("O yt-dlp ainda não está instalado. Instale as dependências listadas em requirements-youtube.txt.") from error
+                    options = {"format": "bestaudio[ext=m4a]/bestaudio/best", "outtmpl": str(Path(temp_dir) / "source.%(ext)s"), "noplaylist": True, "quiet": True, "no_warnings": True, "max_filesize": 512 * 1024 * 1024, "progress_hooks": [download_progress], "proxy": "", **youtube_js_runtime_options()}
+                    with yt_dlp.YoutubeDL(options) as downloader:
+                        extracted = downloader.extract_info(video_url, download=True)
+                        return extracted, Path(downloader.prepare_filename(extracted))
+
+                info, audio_path = youtube_access.run(None, _download_audio)
                 if not audio_path.is_file():
                     candidates = list(Path(temp_dir).glob("source.*"))
                     if not candidates:
@@ -604,7 +607,7 @@ def youtube_mvsep_worker(job_id, video_url, model_id, model_options, source_song
                         ext = (Path(urlparse(entry["url"]).path).suffix or ".mp3").lower().lstrip(".")
                         ext = re.sub(r"[^a-z0-9]", "", ext)[:8] or "mp3"
                         name = f"{uuid4()}.{ext}"
-                        request = Request(entry["url"], headers={"User-Agent": "VoxStage/0.1"})
+                        request = Request(entry["url"], headers={"User-Agent": "VoxStage/2.1.0"})
                         with mvsep_urlopen(request, timeout=120) as response, (MEDIA / name).open("wb") as destination:
                             content_length = int(response.headers.get("Content-Length") or 0)
                             received = 0
@@ -673,10 +676,6 @@ def youtube_video_download_worker(job_id, video_url):
     try:
         if not valid_youtube_url(video_url):
             raise ValueError("Cole um link direto de vídeo do YouTube.")
-        try:
-            import yt_dlp
-        except ImportError as error:
-            raise RuntimeError("O yt-dlp ainda não está instalado. Instale as dependências listadas em requirements-youtube.txt.") from error
 
         def download_progress(status):
             if status.get("status") == "finished":
@@ -697,26 +696,33 @@ def youtube_video_download_worker(job_id, video_url):
                 if job_id in video_download_jobs:
                     video_download_jobs[job_id].update({"stage": stage, "message": message, "progress": progress, "indeterminate": indeterminate})
 
-        options = {
-            # Prefer a combined stream. If YouTube only exposes separate DASH
-            # tracks, download its video-only stream; the VoxStage background
-            # is intentionally muted and this avoids an FFmpeg dependency.
-            # Keep the temporary download beside its final destination; Windows
-            # can deny cleanup of system-temp directories while yt-dlp still has handles.
-            "format": "best[height<=1080]/bestvideo[height<=1080]/bestvideo/best",
-            "outtmpl": str(MEDIA / f".{file_id}.%(ext)s"),
-            "noplaylist": True,
-            "quiet": True,
-            "no_warnings": True,
-            "windowsfilenames": True,
-            "max_filesize": 2 * 1024 * 1024 * 1024,
-            "progress_hooks": [download_progress],
-            "proxy": "",
-            **youtube_js_runtime_options(),
-        }
-        with yt_dlp.YoutubeDL(options) as downloader:
-            info = youtube_access.run(None, lambda: downloader.extract_info(video_url, download=True))
-            downloaded_path = Path(downloader.prepare_filename(info))
+        def _download_video():
+            try:
+                import yt_dlp
+            except ImportError as error:
+                raise RuntimeError("O yt-dlp ainda não está instalado. Instale as dependências listadas em requirements-youtube.txt.") from error
+            options = {
+                # Prefer a combined stream. If YouTube only exposes separate DASH
+                # tracks, download its video-only stream; the VoxStage background
+                # is intentionally muted and this avoids an FFmpeg dependency.
+                # Keep the temporary download beside its final destination; Windows
+                # can deny cleanup of system-temp directories while yt-dlp still has handles.
+                "format": "best[height<=1080]/bestvideo[height<=1080]/bestvideo/best",
+                "outtmpl": str(MEDIA / f".{file_id}.%(ext)s"),
+                "noplaylist": True,
+                "quiet": True,
+                "no_warnings": True,
+                "windowsfilenames": True,
+                "max_filesize": 2 * 1024 * 1024 * 1024,
+                "progress_hooks": [download_progress],
+                "proxy": "",
+                **youtube_js_runtime_options(),
+            }
+            with yt_dlp.YoutubeDL(options) as downloader:
+                extracted = downloader.extract_info(video_url, download=True)
+                return extracted, Path(downloader.prepare_filename(extracted))
+
+        info, downloaded_path = youtube_access.run(None, _download_video)
         if not downloaded_path.is_file():
             candidates = [path for path in MEDIA.glob(f".{file_id}.*") if path.is_file() and not path.name.endswith((".part", ".ytdl"))]
             if not candidates:

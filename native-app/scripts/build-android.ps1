@@ -1,4 +1,4 @@
-param(
+﻿param(
     [ValidateSet('aarch64', 'armv7', 'i686', 'x86_64')]
     [string]$Target = 'aarch64',
     [switch]$Release,
@@ -33,7 +33,9 @@ $configFlag = if ($StandaloneDebug) {
     @('--config', (Join-Path $tauriRoot 'tauri.android.standalone-debug.conf.json'))
 } else { @() }
 if ($ReleaseCandidate) {
-    $env:VOXSTAGE_BUILD_VERSION = '1.1.0'
+    if (-not $env:VOXSTAGE_BUILD_VERSION) {
+        $env:VOXSTAGE_BUILD_VERSION = (Get-Content (Join-Path $nativeRoot '..\package.json') -Raw | ConvertFrom-Json).version
+    }
     $configFlag += @('--config', (Join-Path $tauriRoot 'tauri.rc.conf.json'))
 }
 if ($ReuseBuildInfo) {

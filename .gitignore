@@ -31,6 +31,11 @@ build-info.js.tmp
 *.jks
 *.keystore
 *.idsig
+*.pem
+*.key
+.archives/
+.remote-incoming/
+android-build-*.log
 native-app/src-tauri/gen/schemas/
 native-app/src-tauri/gen/android/**/build/
 native-app/src-tauri/gen/android/.gradle/

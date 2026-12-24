@@ -335,7 +335,7 @@ fn mobile_mvsep_remove_config(app: AppHandle) -> Result<Value, String> {
 fn mvsep_client() -> Result<reqwest::Client, String> {
     network_client_builder()
         .no_proxy()
-        .user_agent("VoxStage/0.1")
+        .user_agent("VoxStage/2.1.0")
         .timeout(Duration::from_secs(120))
         .build().map_err(|error| format!("Não consegui iniciar a conexão MVSep: {error}"))
 }

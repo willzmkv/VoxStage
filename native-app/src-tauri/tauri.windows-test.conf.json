@@ -1,11 +1,11 @@
 {
   "productName": "VoxStage",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "app": {
     "windows": [
       {
         "label": "main",
-        "title": "VoxStage 2.0.0 Debug",
+        "title": "VoxStage 2.1.0 Debug",
         "url": "http://127.0.0.1:8000/",
         "width": 1280,
         "height": 820,

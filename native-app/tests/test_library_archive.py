@@ -21,7 +21,9 @@ import library_archive as archive
 
 class ArchiveTests(unittest.TestCase):
     def setUp(self):
-        self.temp = tempfile.TemporaryDirectory(prefix="archive-test-", dir=ROOT / "native-app/test-results")
+        results_dir = ROOT / "native-app/test-results"
+        results_dir.mkdir(parents=True, exist_ok=True)
+        self.temp = tempfile.TemporaryDirectory(prefix="archive-test-", dir=results_dir)
         self.root = Path(self.temp.name)
         self.media = self.root / "music"
         self.media.mkdir()

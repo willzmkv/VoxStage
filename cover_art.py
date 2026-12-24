@@ -13,7 +13,7 @@ from urllib.parse import urlencode, urlparse, unquote, parse_qs
 from urllib.request import Request, HTTPRedirectHandler, build_opener
 from uuid import uuid4
 
-USER_AGENT = 'VoxStage/1.2.0 (https://github.com/kaua0f0m/VoxStage)'
+USER_AGENT = 'VoxStage/2.1.0 (https://github.com/kaua0f0m/VoxStage)'
 MBID = r'[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}'
 
 

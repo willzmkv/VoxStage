@@ -17,7 +17,7 @@ cpSync(resolve(projectRoot, 'fonts'), resolve(webDist, 'fonts'), { recursive: tr
 cpSync(resolve(projectRoot, 'audio'), resolve(webDist, 'audio'), { recursive: true, force: true });
 mkdirSync(resolve(webDist,'branding'),{recursive:true});
 copyFileSync(resolve(projectRoot,'branding/voxstage-animated.svg'),resolve(webDist,'branding/voxstage-animated.svg'));
-for (const name of ['build-info.js','build-info.json','index.html', 'interface-bootstrap.js', 'menu-shell.js', 'menu-shell.css', 'menu-pages.js', 'menu-pages.css', 'stage-shell.js', 'stage-shell.css', 'lyrics-model.js', 'app.js', 'scoring.js', 'scoring.css', 'microphone-input.js','phone-microphone.js','mobile-stage.css', 'android-tv.js', 'android-tv.css', 'onboarding.js', 'onboarding.css', 'qr-code.js', 'remote.html']) {
+for (const name of ['build-info.js','build-info.json','index.html', 'interface-bootstrap.js', 'menu-shell.js', 'menu-shell.css', 'menu-pages.js', 'menu-pages.css', 'stage-shell.js', 'stage-shell.css', 'stage-celebration.js', 'lyrics-model.js', 'app.js', 'auto-sync.js', 'vocal-fx.js', 'scoring.js', 'scoring.css', 'microphone-input.js','phone-microphone.js','mobile-stage.css', 'android-tv.js', 'android-tv.css', 'onboarding.js', 'onboarding.css', 'qr-code.js', 'remote.html']) {
   copyFileSync(resolve(projectRoot, name), resolve(webDist, name));
 }
 const androidResources = resolve(nativeRoot, 'src-tauri/gen/android/app/src/main/res');

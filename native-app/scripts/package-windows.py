@@ -126,7 +126,7 @@ def main() -> None:
             raise SystemExit('Prepare the complete package before refreshing frontend assets.')
         for name in ['THIRD_PARTY_NOTICES.md', 'README.md', 'CHANGELOG.md']:
             shutil.copy2(ROOT / name, PACKAGE / name)
-        if "-" in VERSION:
+        if "-" in VERSION and (ROOT / 'TESTE-1.1.md').is_file():
             shutil.copy2(ROOT / 'TESTE-1.1.md', PACKAGE / 'TESTE-1.1.md')
         write_archive()
         return
@@ -186,7 +186,7 @@ def main() -> None:
     (PACKAGE / "branding").mkdir(exist_ok=True)
     shutil.copy2(ROOT / "branding/voxstage-animated.svg", PACKAGE / "branding/voxstage-animated.svg")
     shutil.copy2(ROOT / "CHANGELOG.md", PACKAGE / "CHANGELOG.md")
-    if "-" in VERSION:
+    if "-" in VERSION and (ROOT / "TESTE-1.1.md").is_file():
         shutil.copy2(ROOT / "TESTE-1.1.md", PACKAGE / "TESTE-1.1.md")
     (PACKAGE / "RUNTIMES.json").write_text(json.dumps({"python":sys.version, "packages":versions}, indent=2), encoding="utf-8")
     # WScript launches the GUI executable without opening a command window.

@@ -1,4 +1,4 @@
-param([switch]$UseBuiltLibraries)
+﻿param([switch]$UseBuiltLibraries)
 
 $ErrorActionPreference = 'Stop'
 $nativeRoot = Split-Path -Parent $PSScriptRoot
@@ -33,8 +33,10 @@ try {
     } finally { Pop-Location }
     $apk = Join-Path $androidRoot 'app\build\outputs\apk\universal\release\app-universal-release.apk'
     if (-not (Test-Path -LiteralPath $apk)) { throw "Não encontrei o APK: $apk" }
-    $releaseDir = Join-Path (Split-Path -Parent $nativeRoot) 'releases\V1.0.1'
+    $appVersion = (Get-Content (Join-Path $nativeRoot '..\package.json') -Raw | ConvertFrom-Json).version
+    $releaseDir = Join-Path (Split-Path -Parent $nativeRoot) "releases\V$appVersion"
     New-Item -ItemType Directory -Path $releaseDir -Force | Out-Null
-    Copy-Item -LiteralPath $apk -Destination (Join-Path $releaseDir 'VoxStage-1.0.1-Android-GoogleTV.apk') -Force
-    Write-Host "Android / Google TV: $releaseDir\VoxStage-1.0.1-Android-GoogleTV.apk"
+    $apkName = "VoxStage-$appVersion-Android-GoogleTV.apk"
+    Copy-Item -LiteralPath $apk -Destination (Join-Path $releaseDir $apkName) -Force
+    Write-Host "Android / Google TV: $releaseDir\$apkName"
 } finally { Pop-Location }
