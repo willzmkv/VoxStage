@@ -1,0 +1,69 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  checks:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Sync frontend and verify shared Android Python assets
+        shell: pwsh
+        run: |
+          node native-app/scripts/sync-frontend.mjs
+          foreach ($f in @("cover_art.py","library_archive.py","youtube_support.py")) {
+            $h1 = (Get-FileHash $f).Hash
+            $h2 = (Get-FileHash "native-app/src-tauri/gen/android/app/src/main/assets/$f").Hash
+            if ($h1 -ne $h2) { throw "Asset drift detected for $f" }
+          }
+
+      - name: Syntax check JS and Python
+        shell: pwsh
+        run: |
+          $js = Get-ChildItem -File -Filter "*.js" | Select-Object -ExpandProperty FullName
+          $js += Get-ChildItem -Path "audio" -Recurse -File -Filter "*.js" | Select-Object -ExpandProperty FullName
+          foreach ($f in $js) {
+            node --check $f
+            if ($LASTEXITCODE -ne 0) { throw "JS syntax failed: $f" }
+          }
+          $env:PYTHONDONTWRITEBYTECODE = "1"
+          python -c "import ast, pathlib; [ast.parse(p.read_text(encoding='utf-8-sig'), str(p)) for p in list(pathlib.Path('.').glob('*.py')) + list(pathlib.Path('native-app/scripts').glob('*.py'))]"
+
+      - name: Run Node unit tests
+        shell: pwsh
+        run: |
+          node native-app/tests/build-info.cjs
+          node native-app/tests/lyrics-model.cjs
+          node native-app/tests/scoring-core.cjs
+          node native-app/tests/verify-stage-celebration.cjs
+
+      - name: Run Python unit tests
+        shell: pwsh
+        env:
+          PYTHONDONTWRITEBYTECODE: '1'
+        run: |
+          python native-app/tests/test_security.py
+          python native-app/tests/test_library_archive.py
+          python native-app/tests/test_covers.py
+          python native-app/tests/test_phone_microphone.py
+          python native-app/tests/test_youtube_policy.py
+
+      - name: Run Rust unit & integration tests
+        run: |
+          cargo test --lib --manifest-path native-app/src-tauri/Cargo.toml
+          cargo check --lib --features desktop-standalone --manifest-path native-app/src-tauri/Cargo.toml

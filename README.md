@@ -14,6 +14,30 @@
 Local karaoke for Windows, Android phones and Android / Google TV. The same
 Android application detects a TV and adapts its interface and remote controls.
 
+## Novidades da 2.1
+
+- Alinhamento automático local por palavra com Whisper (`whisper_aligner.py` / `auto-sync.js`) e monitor vocal com efeitos e anti-microfonia DSP (`vocal-fx.js`).
+- Intro splash com plateia, placar final animado (`stage-celebration.js`) e fila inteligente com rotação justa.
+- Servidor remoto unificado em Rust (`axum` + WebSocket em `native-app/src-tauri/src/remote_server.rs`) usado na Android TV e disponível em preview no desktop via `VOXSTAGE_RUST_SERVER=1` (padrão segue Python `server.py`; rollback imediato com `VOXSTAGE_RUST_SERVER=0`).
+- Blindagem de segurança LAN/WebRTC/arquivos, Windows Job Object + sidecar stdio (`sidecar.py`) e armazenamento DPAPI compatível entre Rust e Python (`secrets.rs`).
+
+> **Microfone sem fio no celular:** navegadores móveis exigem HTTPS confiável para `getUserMedia` (uma rede Wi-Fi local em HTTP serve para fila, pedidos, controle e placar, mas não libera o microfone no navegador). Para transmissão de áudio ao vivo sem avisos de certificado, use o app Android nativo.
+
+> **Testes locais rápidos:**
+> ```powershell
+> node native-app/scripts/sync-frontend.mjs
+> node native-app/tests/build-info.cjs
+> node native-app/tests/lyrics-model.cjs
+> node native-app/tests/scoring-core.cjs
+> node native-app/tests/verify-stage-celebration.cjs
+> python native-app/tests/test_security.py
+> python native-app/tests/test_library_archive.py
+> python native-app/tests/test_covers.py
+> python native-app/tests/test_phone_microphone.py
+> python native-app/tests/test_youtube_policy.py
+> cargo test --lib --manifest-path native-app/src-tauri/Cargo.toml
+> ```
+
 ## Novidades da 2.0
 
 - Novas interfaces para PC, Android e TV, com importação guiada, fila e navegação por controle remoto.

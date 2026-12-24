@@ -302,7 +302,22 @@ async function api(path, options = {}) {
     try { return await mobileApi(path, options); }
     catch (error) { throw error instanceof Error ? error : new Error(String(error || 'Falha na operação Android.')); }
   }
-  const response = await fetch(path, options);
+  const timeoutMs = Number(options.timeoutMs) > 0 ? Number(options.timeoutMs) : 30000;
+  const fetchOptions = { ...options };
+  delete fetchOptions.timeoutMs;
+  let timer = 0;
+  let controller = null;
+  if (!fetchOptions.signal && typeof AbortController === 'function') {
+    controller = new AbortController();
+    fetchOptions.signal = controller.signal;
+    timer = setTimeout(() => controller.abort(new Error('Tempo limite da requisição excedido.')), timeoutMs);
+  }
+  let response;
+  try {
+    response = await fetch(path, fetchOptions);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
   if (!response.ok) {
     const body = await response.text();
     let detail; try { detail = JSON.parse(body); } catch {}

@@ -51,8 +51,10 @@
     const frequency = rate / refined;
     return {frequency:frequency >= 65 && frequency <= 1000 ? frequency : 0, confidence:Math.max(0, 1 - center), rms};
   }
-  const midi = frequency => frequency > 0 ? 69 + 12 * Math.log2(frequency / 440) : NaN;
-  const frequencyForNote = note => 440 * 2 ** ((note - 69) / 12);
+  let referenceA4Hz = 440;
+  function setReferenceA4(hz) { const value = Number(hz); if (Number.isFinite(value) && value >= 415 && value <= 466) referenceA4Hz = value; return referenceA4Hz; }
+  const midi = (frequency, a4 = referenceA4Hz) => frequency > 0 ? 69 + 12 * Math.log2(frequency / a4) : NaN;
+  const frequencyForNote = (note, a4 = referenceA4Hz) => a4 * 2 ** ((note - 69) / 12);
   const median = values => { const sorted = values.slice().sort((a,b) => a-b), middle = Math.floor(sorted.length / 2); return sorted.length % 2 ? sorted[middle] : (sorted[middle-1]+sorted[middle])/2; };
   function stabilizeReference(track, noiseFloor = .0015) {
     const raw = track.frequencies, length = raw.length, step = track.step || STEP;
@@ -231,6 +233,6 @@
   function starRating(percent) {
     return {stars:[9,18,27,36,45].filter(threshold=>percent>=threshold-1e-8).length,gold:percent>=55-1e-8};
   }
-  root.VoxStagePitch = {RATE, FRAME, STEP, MIN_CONFIDENCE, resample, detect, midi, frequencyForNote, stabilizeReference, PitchDisplaySmoother, noteName, centsDifference, accuracy, referenceAt, referenceCandidates, mergeReferences, Score,starRating};
+  root.VoxStagePitch = {RATE, FRAME, STEP, MIN_CONFIDENCE, setReferenceA4, getReferenceA4: () => referenceA4Hz, resample, detect, midi, frequencyForNote, stabilizeReference, PitchDisplaySmoother, noteName, centsDifference, accuracy, referenceAt, referenceCandidates, mergeReferences, Score,starRating};
   if (typeof module !== 'undefined') module.exports = root.VoxStagePitch;
 })(globalThis);
