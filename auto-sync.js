@@ -111,7 +111,7 @@
     const nyquist = sampleRate / 2;
     const low = Math.max(0.001, Math.min(0.95, lowFreq / nyquist));
     const high = Math.max(low + 0.01, Math.min(0.99, highFreq / nyquist));
-    const center = (low + high) / 2;
+    const center = Math.sqrt(low * high);
     const bw = high - low;
     const q = center / bw;
 
@@ -308,15 +308,19 @@
       return results;
     }
 
-    function groupNetSinging(j, k) {
-      let sum = 0;
-      for (let idx = j; idx <= k; idx++) {
-        sum += (phrases[idx].end - phrases[idx].start);
+    const singingPrefix = new Float64Array(M + 1);
+    const gapPenaltyPrefix = new Float64Array(M + 1);
+    for (let idx = 0; idx < M; idx++) {
+      singingPrefix[idx + 1] = singingPrefix[idx] + (phrases[idx].end - phrases[idx].start);
+      if (idx + 1 < M) {
+        const gap = phrases[idx + 1].start - phrases[idx].end;
+        gapPenaltyPrefix[idx + 1] = gapPenaltyPrefix[idx] + (gap > 2.0 ? (gap - 2.0) * 25.0 : 0);
+      } else {
+        gapPenaltyPrefix[idx + 1] = gapPenaltyPrefix[idx];
       }
-      return sum;
     }
 
-    const totalNetSinging = phrases.reduce((acc, p) => acc + (p.end - p.start), 0) || 1;
+    const totalNetSinging = singingPrefix[M] || 1;
     const dp = Array.from({ length: N + 1 }, () => new Float64Array(M + 1).fill(Infinity));
     const parent = Array.from({ length: N + 1 }, () => new Int32Array(M + 1).fill(-1));
     dp[0][0] = 0;
@@ -327,13 +331,8 @@
         for (let k = i - 1; k < j; k++) {
           if (dp[i - 1][k] === Infinity) continue;
 
-          let gapPenalty = 0;
-          for (let gapIdx = k; gapIdx < j - 1; gapIdx++) {
-            const gap = phrases[gapIdx + 1].start - phrases[gapIdx].end;
-            if (gap > 2.0) gapPenalty += (gap - 2.0) * 25.0;
-          }
-
-          const phraseDuration = groupNetSinging(k, j - 1);
+          const gapPenalty = j - 1 > k ? (gapPenaltyPrefix[j - 1] - gapPenaltyPrefix[k]) : 0;
+          const phraseDuration = singingPrefix[j] - singingPrefix[k];
           const ratio = phraseDuration / totalNetSinging;
           const diff = ratio - targetRatio;
           const cost = dp[i - 1][k] + (diff * diff * 120) + gapPenalty;
@@ -518,24 +517,25 @@
     const stem = song.lead || song.source || song.inst;
     if (!stem) return null;
 
-    const ctx = (typeof window.audioContext !== 'undefined' && window.audioContext)
+    const sharedCtx = (typeof window.audioContext !== 'undefined' && window.audioContext && window.audioContext.state !== 'closed')
       ? window.audioContext
-      : new (window.AudioContext || window.webkitAudioContext)();
+      : null;
+    const tempCtx = sharedCtx ? null : new (window.AudioContext || window.webkitAudioContext)();
+    const ctx = sharedCtx || tempCtx;
 
-    const url = resolveMediaUrl(stem);
-    const response = await fetch(url);
-    if (!response.ok) throw new Error(`Falha ao ler áudio (${response.status})`);
-    const arrayBuffer = await response.arrayBuffer();
-    const decoded = await ctx.decodeAudioData(arrayBuffer);
-
-    if (!song.buffers) song.buffers = {};
-    const isIsolated = Boolean(song.lead && stem === song.lead);
-    if (isIsolated) {
-      song.buffers.Lead = decoded;
-    } else {
-      song.buffers.Inst = decoded;
+    try {
+      const url = resolveMediaUrl(stem);
+      const response = await fetch(url);
+      if (!response.ok) throw new Error(`Falha ao ler áudio (${response.status})`);
+      const arrayBuffer = await response.arrayBuffer();
+      const decoded = await ctx.decodeAudioData(arrayBuffer);
+      const isIsolated = Boolean(song.lead && stem === song.lead);
+      return { buffer: decoded, isIsolated };
+    } finally {
+      if (tempCtx && tempCtx.state !== 'closed') {
+        try { await tempCtx.close(); } catch {}
+      }
     }
-    return { buffer: decoded, isIsolated };
   }
 
   // --- Dedicated Progress Modal with Real Visual Progress Bar ---
@@ -698,6 +698,10 @@
 
     // Run AutoSync on ANY song (does not require playback!)
     async autoSyncSong(song, options = {}) {
+      if (this.isProcessing) {
+        if (typeof window.toast === 'function') window.toast('Já existe uma sincronização em andamento.');
+        return null;
+      }
       const targetSong = resolveActiveSong(song);
       if (!targetSong) {
         if (typeof window.toast === 'function') window.toast('Selecione uma música primeiro.');
@@ -1428,8 +1432,14 @@
     setupAutoSyncUI();
   }
 
+  let setupScheduled = false;
   const observer = new MutationObserver(() => {
-    setupAutoSyncUI();
+    if (setupScheduled) return;
+    setupScheduled = true;
+    requestAnimationFrame(() => {
+      setupScheduled = false;
+      setupAutoSyncUI();
+    });
   });
   observer.observe(document.body, { childList: true, subtree: true });
 })();

@@ -191,7 +191,7 @@
   window.addEventListener('voxstage-queue-changed',refreshQueue);
   window.addEventListener('voxstage-score-playback',()=>queueMicrotask(refreshQueue));
   const oldPlay=playSong;playSong=async function(id, optionalSinger=null){
-    if(!songs.some(s=>s.id===id))return;const index=remoteSongQueue.findIndex(item=>(typeof item==='object'?item.id:item)===id);if(index>=0)remoteSongQueue.splice(index,1);
+    if(!songs.some(s=>s.id===id))return;
     try{return await oldPlay(id, optionalSinger);}finally{refreshLibrary();}
   };
   const oldStop=stopSong;stopSong=function(){oldStop();$('nowTitle').textContent=txt('Escolha uma música','Choose a song');$('nowArtist').textContent=txt('Seu palco está esperando','The stage is waiting');setMiniStage(null);refreshQueue();};

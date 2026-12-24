@@ -480,3 +480,13 @@ body.voxstage-v2 #display.palco-livre .palco-next-up-ticker .ticker-queue {
     border-radius: 18px;
   }
 }
+@media (prefers-reduced-motion: reduce) {
+  .stage-celebration-overlay,
+  .stage-celebration-card,
+  .intro-pulse-dot,
+  .score-star-item,
+  .stage-next-up-ticker {
+    animation: none !important;
+    transition: none !important;
+  }
+}

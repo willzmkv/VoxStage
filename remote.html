@@ -75,9 +75,10 @@ async function command(action,songId){try{await api('/api/remote/control',{metho
 function renderSongs(){const query=$('songSearch').value.trim().toLocaleLowerCase();const list=library.filter(song=>`${song.title} ${song.artist}`.toLocaleLowerCase().includes(query));$('songList').innerHTML=list.length?list.map(song=>`<article class="song"><div class="song-name"><strong>${escapeHtml(song.title)}</strong><span>${escapeHtml(song.artist||(english?'Unknown artist':'Artista desconhecido'))}</span></div><button class="btn secondary" data-request-song="${escapeHtml(song.id)}">${english?'Request':'Pedir'}</button></article>`).join(''):`<div class="empty">${english?'No songs found.':'Nenhuma música encontrada.'}</div>`;document.querySelectorAll('[data-request-song]').forEach(button=>button.onclick=()=>requestSong({songId:button.dataset.requestSong}))}
 function escapeHtml(value=''){return String(value).replace(/[&<>"']/g,char=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[char]))}
 async function requestSong(body){try{const singerName=$('singerName')?.value.trim()||localStorage.getItem('voxstage-singer-name')||(english?'Guest':'Convidado');const item=await api('/api/remote/request',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({...body,singerName})});requestIds=[item.id,...requestIds.filter(id=>id!==item.id)].slice(0,20);sessionStorage.setItem('voxstageRemoteRequests',JSON.stringify(requestIds));$('requestStatus').classList.remove('error');$('requestStatus').textContent=item.status==='approved'?(english?`${item.title} · added to the queue (${singerName}).`:`${item.title} · adicionada à fila (${singerName}).`):(english?`Request sent: ${item.title} · waiting for approval.`:`Pedido enviado: ${item.title} · aguardando aprovação.`);}catch(error){$('requestStatus').textContent=error.message;$('requestStatus').classList.add('error')}}
-async function refresh(){try{state=await api('/api/remote/state');$('tvMvsepPanel').hidden=state.hostType!=='tv';$('connection').innerHTML=`<i class="dot"></i><span>${english?'Connected to host':'Conectado ao host'}</span>`;$('nowTitle').textContent=state.title||(english?'Nothing is playing':'Nenhuma música tocando');const singerBadge=state.singer?` 🎤 ${state.singer}`:'';$('nowArtist').textContent=(state.artist||(english?'Waiting for a song':'Aguardando música'))+singerBadge;if(state.lastScore&&$('lastScoreBanner')){$('lastScoreBanner').hidden=false;$('scoreBannerBadge').textContent=state.lastScore.tier==='high'?(english?'🌟 SHOWMAN':'🌟 SHOWMAN'):state.lastScore.tier==='medium'?(english?'👏 GREAT JOB':'👏 MANDOU BEM'):(english?'😅 NICE TRY':'😅 VALEU A TENTATIVA');$('scoreBannerSinger').textContent=`🎤 ${state.lastScore.singer}`;$('scoreBannerSong').textContent=state.lastScore.title;$('scoreBannerPoints').textContent=`${Number(state.lastScore.points).toLocaleString('pt-BR')} pts`;$('scoreBannerStars').textContent='★'.repeat(state.lastScore.stars||0);}else if(!state.lastScore&&$('lastScoreBanner')){$('lastScoreBanner').hidden=true;}$('playPause').textContent=state.playing?'⏸':'▶';$('playPause').setAttribute('aria-label',state.playing?(english?'Pause':'Pausar'):(english?'Play':'Tocar'));const items=await Promise.all(requestIds.slice(0,8).map(async id=>{try{return await api(`/api/remote/request/${id}`)}catch{return null}}));const statuses=items.filter(Boolean);if(statuses.length){const item=statuses.find(request=>request.status==='pending')||statuses[0];const labels=english?{pending:'awaiting approval',approved:'accepted',rejected:'rejected by host'}:{pending:'aguardando aprovação',approved:'aceito',rejected:'recusado pelo host'};$('requestStatus').textContent=`${item.title}: ${labels[item.status]||item.status}.`;$('requestStatus').classList.toggle('error',item.status==='rejected')} }catch(error){$('connection').innerHTML=`<span class="error">${english?'Host disconnected':'Host desconectado'}</span>`;if(error.message.includes('Sessão remota')){$('app').hidden=true;$('fatal').hidden=false}}}
-async function init(){token=location.hash.slice(1)||sessionStorage.getItem('voxstageRemoteToken');if(!token){$('fatal').hidden=false;return}sessionStorage.setItem('voxstageRemoteToken',token);history.replaceState(null,'',location.pathname);const savedName=localStorage.getItem('voxstage-singer-name')||'';if($('singerName')){$('singerName').value=savedName;$('singerName').oninput=()=>localStorage.setItem('voxstage-singer-name',$('singerName').value.trim());}try{library=await api('/api/remote/library');renderSongs();$('app').hidden=false;refresh();setInterval(refresh,2500);setInterval(async()=>{try{library=await api('/api/remote/library');renderSongs()}catch{}},12000)}catch(error){$('fatal').hidden=false;$('fatal').textContent=error.message}}
-$('previous').onclick=()=>command('previous');$('next').onclick=()=>command('next');$('playPause').onclick=()=>command(state?.playing?'pause':'play');$('newRequest').onclick=()=>{const title=$('newTitle').value.trim();if(!title){$('requestStatus').textContent='Digite o nome da música.';return}requestSong({title,artist:$('newArtist').value.trim()});$('newTitle').value=''};$('songSearch').oninput=renderSongs;
+let refreshTimer=0,libraryTimer=0,refreshBusy=false,activeOfferId=null,micStarting=false;
+async function refresh(){if(refreshBusy)return;refreshBusy=true;try{state=await api('/api/remote/state');$('tvMvsepPanel').hidden=state.hostType!=='tv';$('connection').innerHTML=`<i class="dot"></i><span>${english?'Connected to host':'Conectado ao host'}</span>`;$('nowTitle').textContent=state.title||(english?'Nothing is playing':'Nenhuma música tocando');const singerBadge=state.singer?` 🎤 ${state.singer}`:'';$('nowArtist').textContent=(state.artist||(english?'Waiting for a song':'Aguardando música'))+singerBadge;if(state.lastScore&&$('lastScoreBanner')){$('lastScoreBanner').hidden=false;$('scoreBannerBadge').textContent=state.lastScore.tier==='high'?(english?'🌟 SHOWMAN':'🌟 SHOWMAN'):state.lastScore.tier==='medium'?(english?'👏 GREAT JOB':'👏 MANDOU BEM'):(english?'😅 NICE TRY':'😅 VALEU A TENTATIVA');$('scoreBannerSinger').textContent=`🎤 ${state.lastScore.singer}`;$('scoreBannerSong').textContent=state.lastScore.title;$('scoreBannerPoints').textContent=`${Number(state.lastScore.points||0).toLocaleString(english?'en-US':'pt-BR')} pts`;const stars=Math.max(0,Math.min(5,Math.round(Number(state.lastScore.stars)||0)));$('scoreBannerStars').textContent='★'.repeat(stars);}else if(!state.lastScore&&$('lastScoreBanner')){$('lastScoreBanner').hidden=true;}$('playPause').textContent=state.playing?'⏸':'▶';$('playPause').setAttribute('aria-label',state.playing?(english?'Pause':'Pausar'):(english?'Play':'Tocar'));const items=await Promise.all(requestIds.slice(0,8).map(async id=>{try{return await api(`/api/remote/request/${id}`)}catch{return null}}));const statuses=items.filter(Boolean);if(statuses.length){const item=statuses.find(request=>request.status==='pending')||statuses[0];const labels=english?{pending:'awaiting approval',approved:'accepted',rejected:'rejected by host'}:{pending:'aguardando aprovação',approved:'aceito',rejected:'recusado pelo host'};$('requestStatus').textContent=`${item.title}: ${labels[item.status]||item.status}.`;$('requestStatus').classList.toggle('error',item.status==='rejected')} }catch(error){$('connection').innerHTML=`<span class="error">${english?'Host disconnected':'Host desconectado'}</span>`;if(error.message.includes('Sessão remota')){clearInterval(refreshTimer);clearInterval(libraryTimer);$('app').hidden=true;$('fatal').hidden=false}}finally{refreshBusy=false}}
+async function init(){token=location.hash.slice(1)||sessionStorage.getItem('voxstageRemoteToken');if(!token){$('fatal').hidden=false;return}sessionStorage.setItem('voxstageRemoteToken',token);history.replaceState(null,'',location.pathname);const savedName=localStorage.getItem('voxstage-singer-name')||'';if($('singerName')){$('singerName').value=savedName;$('singerName').oninput=()=>localStorage.setItem('voxstage-singer-name',$('singerName').value.trim());}try{library=await api('/api/remote/library');renderSongs();$('app').hidden=false;refresh();refreshTimer=setInterval(refresh,2500);libraryTimer=setInterval(async()=>{try{library=await api('/api/remote/library');renderSongs()}catch{}},12000)}catch(error){$('fatal').hidden=false;$('fatal').textContent=error.message}}
+$('previous').onclick=()=>command('previous');$('next').onclick=()=>command('next');$('playPause').onclick=()=>command(state?.playing?'pause':'play');$('newRequest').onclick=()=>{const title=$('newTitle').value.trim();if(!title){$('requestStatus').textContent=english?'Enter a song title.':'Digite o nome da música.';return}requestSong({title,artist:$('newArtist').value.trim()});$('newTitle').value=''};$('songSearch').oninput=renderSongs;
 if(english){$('tvMvsepHeading').textContent='MVSEP key on Google TV';$('tvMvsepCopy').textContent='Paste your MVSEP key to save it on the connected TV.';$('tvMvsepKey').placeholder='MVSEP API key';$('sendTvMvsep').textContent='Send key to TV'}
 $('sendTvMvsep').onclick=async()=>{const key=$('tvMvsepKey').value.trim();if(!key){$('tvMvsepStatus').textContent=english?'Paste your key first.':'Cole sua chave antes de enviar.';return}$('sendTvMvsep').disabled=true;$('tvMvsepStatus').textContent=english?'Sending key…':'Enviando chave…';try{await api('/api/remote/mvsep/config',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({token:key})});$('tvMvsepKey').value='';$('tvMvsepStatus').textContent=english?'Key saved on the TV.':'Chave salva na TV.'}catch(error){$('tvMvsepStatus').textContent=error.message}finally{$('sendTvMvsep').disabled=false}};
 
@@ -128,8 +129,7 @@ async function startPhoneMicrophone() {
     audio: {
       echoCancellation: antiFeedback,
       noiseSuppression: antiFeedback,
-      autoGainControl: antiFeedback,
-      latency: 0
+      autoGainControl: antiFeedback
     },
     video: false
   });
@@ -157,7 +157,7 @@ async function startPhoneMicrophone() {
     console.warn('Level meter indisponível:', e);
   }
 
-  const pc = new RTCPeerConnection({ iceServers: [{ urls: 'stun:stun.l.google.com:19302' }] });
+  const pc = new RTCPeerConnection({ iceServers: [] });
   micPeer = pc;
 
   micStream.getAudioTracks().forEach(track => pc.addTrack(track, micStream));
@@ -166,11 +166,13 @@ async function startPhoneMicrophone() {
   pc.onicecandidate = event => {
     if (event.candidate) {
       candidates.push(event.candidate.toJSON());
-      void api('/api/remote/webrtc/candidate', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ role: 'phone', candidate: event.candidate.toJSON() })
-      }).catch(() => {});
+      if (activeOfferId) {
+        void api('/api/remote/webrtc/candidate', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ role: 'phone', offerId: activeOfferId, candidate: event.candidate.toJSON() })
+        }).catch(() => {});
+      }
     }
   };
 
@@ -196,23 +198,27 @@ async function startPhoneMicrophone() {
 
   const fullOfferSdp = pc.localDescription ? { sdp: pc.localDescription.sdp, type: pc.localDescription.type } : { sdp: offer.sdp, type: offer.type };
 
-  await api('/api/remote/webrtc/offer', {
+  const offerRes = await api('/api/remote/webrtc/offer', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ offer: fullOfferSdp, candidates })
   });
+  activeOfferId = offerRes?.offerId || null;
 
-  let answerReceived = false, attempts = 0;
+  let answerReceived = false, attempts = 0, pollBusy = false;
   micPollingTimer = setInterval(async () => {
-    if (answerReceived || attempts > 30 || !micPeer) {
+    if (pollBusy) return;
+    if (answerReceived || attempts > 30 || micPeer !== pc) {
       if (attempts > 30 && !answerReceived) {
-        stopPhoneMicrophone('Host não respondeu ao microfone. Abra o VoxStage no PC.');
+        stopPhoneMicrophone('Host não respondeu ao microfone. Abra o VoxStage no PC.', true);
       }
       return;
     }
+    pollBusy = true;
     attempts++;
     try {
       const res = await api('/api/remote/webrtc/answer');
+      if (micPeer !== pc || answerReceived) return;
       if (res && res.answer && pc.signalingState !== 'stable') {
         answerReceived = true;
         clearInterval(micPollingTimer);
@@ -221,11 +227,15 @@ async function startPhoneMicrophone() {
           try { await pc.addIceCandidate(new RTCIceCandidate(c)); } catch {}
         }
       }
-    } catch {}
+    } catch {} finally {
+      pollBusy = false;
+    }
   }, 400);
 }
 
-function stopPhoneMicrophone(msg = 'Microfone desligado.') {
+function stopPhoneMicrophone(msg = 'Microfone desligado.', sendReset = true) {
+  const ownedOfferId = activeOfferId;
+  activeOfferId = null;
   clearInterval(micLevelTimer);
   clearInterval(micPollingTimer);
   if (micAudioCtx) { try { micAudioCtx.close(); } catch {} micAudioCtx = null; }
@@ -237,24 +247,38 @@ function stopPhoneMicrophone(msg = 'Microfone desligado.') {
     try { micPeer.close(); } catch {}
     micPeer = null;
   }
-  void api('/api/remote/webrtc/reset', { method: 'POST' }).catch(() => {});
-  $('micBadge').textContent = 'Desligado';
+  if (sendReset && ownedOfferId) {
+    void api('/api/remote/webrtc/reset', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ offerId: ownedOfferId })
+    }).catch(() => {});
+  }
+  $('micBadge').textContent = english ? 'Off' : 'Desligado';
   $('micBadge').style.background = '#252529';
   $('micBadge').style.color = '#999';
   $('micLevelContainer').style.display = 'none';
   $('micStatus').textContent = msg;
   $('toggleMicBtn').classList.remove('secondary');
-  $('toggleMicBtn').innerHTML = '<span>🎤 Ligar Microfone</span>';
+  $('toggleMicBtn').innerHTML = english ? '<span>🎤 Turn On Microphone</span>' : '<span>🎤 Ligar Microfone</span>';
 }
 
+window.addEventListener('pagehide', () => {
+  if (activeOfferId || micPeer || micStream) stopPhoneMicrophone('Microfone desligado.', true);
+});
+
 $('toggleMicBtn').onclick = async () => {
+  if (micStarting) return;
   if (micPeer || micStream) {
-    stopPhoneMicrophone();
+    stopPhoneMicrophone(english ? 'Microphone turned off.' : 'Microfone desligado.', true);
   } else {
+    micStarting = true;
     try {
       await startPhoneMicrophone();
     } catch (err) {
-      stopPhoneMicrophone(err.message || String(err));
+      stopPhoneMicrophone(err.message || String(err), Boolean(activeOfferId));
+    } finally {
+      micStarting = false;
     }
   }
 };

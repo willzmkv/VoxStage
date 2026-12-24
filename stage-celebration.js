@@ -4,15 +4,38 @@
 
   // --- 1. Procedural Audio Synthesizer (Web Audio API) ---
   let sfxCtx = null;
+  let sfxLimiter = null;
   function getSfxContext() {
+    const shared = window.audioContext || window.VoxStageAudioContext;
+    if (shared && shared.state !== 'closed') {
+      if (shared.state === 'suspended') void shared.resume();
+      return shared;
+    }
     if (!sfxCtx || sfxCtx.state === 'closed') {
       const AudioCtx = window.AudioContext || window.webkitAudioContext;
       sfxCtx = new AudioCtx();
+      sfxLimiter = null;
     }
     if (sfxCtx.state === 'suspended') {
       void sfxCtx.resume();
     }
     return sfxCtx;
+  }
+
+  function getSfxOutput(ctx) {
+    if (ctx === sfxCtx) {
+      if (!sfxLimiter) {
+        sfxLimiter = ctx.createDynamicsCompressor();
+        sfxLimiter.threshold.value = -1.5;
+        sfxLimiter.knee.value = 0;
+        sfxLimiter.ratio.value = 20;
+        sfxLimiter.attack.value = 0.002;
+        sfxLimiter.release.value = 0.08;
+        sfxLimiter.connect(ctx.destination);
+      }
+      return sfxLimiter;
+    }
+    return ctx.destination;
   }
 
   function createPinkNoiseBuffer(ctx, duration) {
@@ -74,7 +97,7 @@
 
     source.connect(filter);
     filter.connect(gain);
-    gain.connect(ctx.destination);
+    gain.connect(getSfxOutput(ctx));
     source.start();
 
     if (whistles) {
@@ -98,7 +121,7 @@
     gain.gain.exponentialRampToValueAtTime(0.001, startTime + 0.58);
 
     osc.connect(gain);
-    gain.connect(ctx.destination);
+    gain.connect(getSfxOutput(ctx));
     osc.start(startTime);
     osc.stop(startTime + 0.6);
   }
@@ -129,7 +152,7 @@
 
         osc.connect(filter);
         filter.connect(gain);
-        gain.connect(ctx.destination);
+        gain.connect(getSfxOutput(ctx));
         osc.start(stepTime);
         osc.stop(stepTime + (step === 2 ? 0.95 : 0.4));
       });
@@ -172,7 +195,7 @@
 
       osc.connect(filter);
       filter.connect(gain);
-      gain.connect(ctx.destination);
+      gain.connect(getSfxOutput(ctx));
 
       osc.start(time);
       osc.stop(time + note.dur);
@@ -192,7 +215,7 @@
     mGain.gain.exponentialRampToValueAtTime(0.001, startTime + 3.0);
     mSource.connect(mFilter);
     mFilter.connect(mGain);
-    mGain.connect(ctx.destination);
+    mGain.connect(getSfxOutput(ctx));
     mSource.start(startTime + 0.4);
   }
 
@@ -208,7 +231,7 @@
     gain.gain.exponentialRampToValueAtTime(0.001, startTime + 0.45);
 
     osc.connect(gain);
-    gain.connect(ctx.destination);
+    gain.connect(getSfxOutput(ctx));
     osc.start(startTime);
     osc.stop(startTime + 0.48);
   }
@@ -221,22 +244,13 @@
     gain.gain.setValueAtTime(0.08, startTime);
     gain.gain.exponentialRampToValueAtTime(0.001, startTime + 0.035);
     osc.connect(gain);
-    gain.connect(ctx.destination);
+    gain.connect(getSfxOutput(ctx));
     osc.start(startTime);
     osc.stop(startTime + 0.04);
   }
 
-  // Master Sound Dispatcher
+  // Master Sound Dispatcher (procedural synth avoids guaranteed 404 requests for absent sounds/)
   async function playStageSfx(name) {
-    // Try custom mp3 on disk first (e.g. sounds/cheer.mp3)
-    try {
-      const audio = new Audio(`sounds/${name}.mp3`);
-      audio.volume = 0.85;
-      await audio.play();
-      return;
-    } catch {}
-
-    // Fall back to robust procedural Web Audio synthesizer
     try {
       const ctx = getSfxContext();
       const now = ctx.currentTime;
@@ -261,9 +275,10 @@
 
   // --- 2. Confetti Particle Canvas ---
   function launchConfetti(canvas, durationMs = 4500) {
-    if (!canvas) return;
+    if (!canvas) return () => {};
+    if (window.matchMedia?.('(prefers-reduced-motion: reduce)').matches) return () => {};
     const ctx = canvas.getContext('2d');
-    if (!ctx) return;
+    if (!ctx) return () => {};
 
     canvas.width = canvas.parentElement?.clientWidth || window.innerWidth;
     canvas.height = canvas.parentElement?.clientHeight || window.innerHeight;
@@ -288,11 +303,22 @@
 
     const start = performance.now();
     let animId = 0;
+    let stopped = false;
+
+    const stop = () => {
+      if (stopped) return;
+      stopped = true;
+      if (animId) cancelAnimationFrame(animId);
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+      canvas.width = 0;
+      canvas.height = 0;
+    };
 
     function frame(now) {
+      if (stopped) return;
       const elapsed = now - start;
       if (elapsed > durationMs) {
-        ctx.clearRect(0, 0, canvas.width, canvas.height);
+        stop();
         return;
       }
 
@@ -322,10 +348,13 @@
       animId = requestAnimationFrame(frame);
     }
     animId = requestAnimationFrame(frame);
+    return stop;
   }
 
   // --- 3. Intro Splash Screen ---
-  let introResolve = null;
+  let cancelActiveIntro = null;
+  let cancelActiveScoreboard = null;
+  const isEnglishUi = () => (typeof window.getInterfaceLanguage === 'function' ? window.getInterfaceLanguage() : document.documentElement.lang) === 'en-US';
 
   function createIntroElements(stage) {
     let intro = document.getElementById('stageIntroSplash');
@@ -333,6 +362,9 @@
       intro = document.createElement('div');
       intro.id = 'stageIntroSplash';
       intro.className = 'stage-celebration-overlay stage-intro-splash';
+      intro.setAttribute('role', 'dialog');
+      intro.setAttribute('aria-modal', 'true');
+      intro.setAttribute('aria-labelledby', 'introSingerName');
       intro.hidden = true;
       intro.innerHTML = `
         <div class="stage-celebration-card intro-card">
@@ -368,46 +400,58 @@
     stage.classList.add('show');
     stage.classList.remove('mobile-controls-hidden');
 
+    if (cancelActiveIntro) cancelActiveIntro();
     const intro = createIntroElements(stage);
-    const en = () => window.interfaceLanguage === 'en-US';
+    const en = isEnglishUi;
+    const previousFocus = document.activeElement;
 
     const singerName = singer && singer !== 'Palco' ? singer : (en() ? 'Guest Singer' : 'Convidado');
     document.getElementById('introBadgeText').textContent = en() ? '🎤 UP ON STAGE' : '🎤 NO PALCO AGORA';
     document.getElementById('introSingerName').textContent = singerName;
     document.getElementById('introSongTitle').textContent = song?.title || '';
     document.getElementById('introSongArtist').textContent = song?.artist || '';
-    document.getElementById('introSkipBtn').innerHTML = en() ? '<span>Skip intro</span> <small>[Space]</small>' : '<span>Pular introdução</span> <small>[Espaço]</small>';
+    const skipBtn = document.getElementById('introSkipBtn');
+    skipBtn.innerHTML = en() ? '<span>Skip intro</span> <small>[Space]</small>' : '<span>Pular introdução</span> <small>[Espaço]</small>';
 
     intro.hidden = false;
     intro.classList.remove('hiding');
     intro.classList.add('active');
+    try { skipBtn.focus({ preventScroll: true }); } catch {}
 
     // Trigger Crowd Cheer SFX!
     playStageSfx('intro-cheer');
 
     return new Promise(resolve => {
       let cleaned = false;
-      const finishIntro = () => {
-        if (cleaned) return;
-        cleaned = true;
-        clearInterval(timer);
-        intro.classList.add('hiding');
-        setTimeout(() => {
-          intro.hidden = true;
-          intro.classList.remove('active', 'hiding');
-          resolve();
-        }, 320);
-      };
-
-      document.getElementById('introSkipBtn').onclick = finishIntro;
-      intro.onclick = e => { if (e.target === intro) finishIntro(); };
-
+      let hideTimer = 0;
       const keyHandler = e => {
         if (e.key === ' ' || e.key === 'Enter' || e.key === 'Escape') {
-          window.removeEventListener('keydown', keyHandler, true);
+          e.preventDefault();
           finishIntro();
         }
       };
+      const finishIntro = () => {
+        if (cleaned) return;
+        cleaned = true;
+        cancelActiveIntro = null;
+        clearInterval(timer);
+        window.removeEventListener('keydown', keyHandler, true);
+        intro.classList.add('hiding');
+        hideTimer = setTimeout(() => {
+          if (cancelActiveIntro) { resolve(); return; }
+          intro.hidden = true;
+          intro.classList.remove('active', 'hiding');
+          try { previousFocus?.focus?.({ preventScroll: true }); } catch {}
+          resolve();
+        }, 320);
+      };
+      cancelActiveIntro = () => {
+        clearTimeout(hideTimer);
+        finishIntro();
+      };
+
+      skipBtn.onclick = finishIntro;
+      intro.onclick = e => { if (e.target === intro) finishIntro(); };
       window.addEventListener('keydown', keyHandler, true);
 
       // 3.5 seconds animated countdown
@@ -431,7 +475,6 @@
         }
 
         if (elapsed >= totalMs) {
-          window.removeEventListener('keydown', keyHandler, true);
           finishIntro();
         }
       }, 50);
@@ -445,6 +488,9 @@
       board = document.createElement('div');
       board.id = 'stageScoreboardOverlay';
       board.className = 'stage-celebration-overlay stage-scoreboard-overlay';
+      board.setAttribute('role', 'dialog');
+      board.setAttribute('aria-modal', 'true');
+      board.setAttribute('aria-labelledby', 'scoreboardSongTitle');
       board.hidden = true;
       board.innerHTML = `
         <canvas id="stageConfettiCanvas" class="stage-confetti-canvas"></canvas>
@@ -495,9 +541,11 @@
     const stage = document.getElementById('display');
     if (!stage) return Promise.resolve();
 
+    if (cancelActiveScoreboard) cancelActiveScoreboard();
     stage.classList.add('show');
     const board = createScoreboardElements(stage);
-    const en = () => window.interfaceLanguage === 'en-US';
+    const en = isEnglishUi;
+    const previousFocus = document.activeElement;
 
     const singerName = singer && singer !== 'Palco' ? singer : (en() ? 'Guest' : 'Convidado');
     document.getElementById('scoreboardEyebrow').textContent = en() ? 'SHOW FINISHED' : 'FIM DO SHOW';
@@ -508,7 +556,8 @@
 
     const points = Math.max(0, Math.round(scoreData.points || 0));
     const accuracy = Math.max(0, Math.min(100, Number(scoreData.accuracy || 0)));
-    const starCount = Math.max(0, Math.min(5, Math.round(scoreData.stars || (accuracy >= 55 ? 5 : accuracy >= 40 ? 4 : accuracy >= 25 ? 3 : accuracy >= 12 ? 2 : accuracy > 0 ? 1 : 0))));
+    const rawStars = scoreData.stars ?? (accuracy >= 45 ? 5 : accuracy >= 36 ? 4 : accuracy >= 27 ? 3 : accuracy >= 18 ? 2 : accuracy >= 9 ? 1 : 0);
+    const starCount = Math.max(0, Math.min(5, Math.round(Number(rawStars) || 0)));
     const hitNotes = scoreData.hitNotes || 0;
     const totalNotes = scoreData.totalNotes || 0;
 
@@ -530,6 +579,7 @@
 
     // Reset stars
     starItems.forEach(s => s.classList.remove('lit', 'gold'));
+    let stopConfetti = () => {};
 
     if (tier === 'high') {
       badgeEl.className = 'scoreboard-reaction-badge tier-high';
@@ -537,7 +587,7 @@
       titleEl.textContent = en() ? 'LEGENDARY SHOWMAN!' : 'SHOWMAN! HISTÓRICO!';
       subEl.textContent = en() ? `${hitNotes}/${totalNotes} notes hit (${accuracy.toFixed(1)}%)! Standing ovation!` : `${hitNotes}/${totalNotes} notas acertadas (${accuracy.toFixed(1)}%)! A plateia aplaude de pé!`;
       playStageSfx('cheer-huge');
-      launchConfetti(document.getElementById('stageConfettiCanvas'), 5000);
+      stopConfetti = launchConfetti(document.getElementById('stageConfettiCanvas'), 5000);
     } else if (tier === 'medium') {
       badgeEl.className = 'scoreboard-reaction-badge tier-medium';
       badgeEl.textContent = en() ? '👏 GREAT JOB!' : '👏 MANDOU MUITO BEM!';
@@ -566,20 +616,25 @@
     board.hidden = false;
     board.classList.remove('hiding');
     board.classList.add('active');
+    try { nextBtn.focus({ preventScroll: true }); } catch {}
 
     // Animate Odometer counting up
     const pointsEl = document.getElementById('scoreboardPoints');
     const odoDuration = 1800;
     const odoStart = performance.now();
     let starIntervalTriggered = 0;
+    let odoAnimId = 0;
+    let odoStopped = false;
+    const locale = en() ? 'en-US' : 'pt-BR';
 
     function animateOdo(now) {
+      if (odoStopped) return;
       const pTime = now - odoStart;
       const progress = Math.min(1, pTime / odoDuration);
       // Ease out cubic
       const eased = 1 - Math.pow(1 - progress, 3);
       const currentPts = Math.round(eased * points);
-      if (pointsEl) pointsEl.textContent = currentPts.toLocaleString('pt-BR');
+      if (pointsEl) pointsEl.textContent = currentPts.toLocaleString(locale);
 
       // Light stars progressively
       const starThreshold = Math.floor(eased * starCount);
@@ -595,10 +650,10 @@
       }
 
       if (progress < 1) {
-        requestAnimationFrame(animateOdo);
+        odoAnimId = requestAnimationFrame(animateOdo);
       }
     }
-    requestAnimationFrame(animateOdo);
+    odoAnimId = requestAnimationFrame(animateOdo);
 
     // Synchronize score to mobile remotes via API (supports desktop + Android TV bridge)
     try {
@@ -628,27 +683,38 @@
 
     return new Promise(resolve => {
       let cleaned = false;
+      let hideTimer = 0;
+      const keyHandler = e => {
+        if (e.key === ' ' || e.key === 'Enter' || e.key === 'Escape') {
+          e.preventDefault();
+          finishScoreboard();
+        }
+      };
       const finishScoreboard = () => {
         if (cleaned) return;
         cleaned = true;
+        cancelActiveScoreboard = null;
+        odoStopped = true;
+        if (odoAnimId) cancelAnimationFrame(odoAnimId);
+        stopConfetti();
         clearInterval(timer);
+        window.removeEventListener('keydown', keyHandler, true);
         board.classList.add('hiding');
-        setTimeout(() => {
+        hideTimer = setTimeout(() => {
+          if (cancelActiveScoreboard) { resolve(); return; }
           board.hidden = true;
           board.classList.remove('active', 'hiding');
+          try { previousFocus?.focus?.({ preventScroll: true }); } catch {}
           resolve();
         }, 350);
+      };
+      cancelActiveScoreboard = () => {
+        clearTimeout(hideTimer);
+        finishScoreboard();
       };
 
       nextBtn.onclick = finishScoreboard;
       board.onclick = e => { if (e.target === board) finishScoreboard(); };
-
-      const keyHandler = e => {
-        if (e.key === ' ' || e.key === 'Enter' || e.key === 'Escape') {
-          window.removeEventListener('keydown', keyHandler, true);
-          finishScoreboard();
-        }
-      };
       window.addEventListener('keydown', keyHandler, true);
 
       // 8 seconds countdown timer
@@ -658,7 +724,6 @@
         remaining--;
         if (timerText) timerText.textContent = `(${remaining}s)`;
         if (remaining <= 0) {
-          window.removeEventListener('keydown', keyHandler, true);
           finishScoreboard();
         }
       }, 1000);

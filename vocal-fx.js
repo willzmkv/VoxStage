@@ -81,6 +81,8 @@
   let limiter = null;
   let reverbBuffer = null;
   let isRunning = false;
+  let isStarting = false;
+  let cleanupTimer = 0;
   let isRemoteStream = false;
   let gateGain = null;
   let gateAnalyser = null;
@@ -126,65 +128,67 @@
   }
 
   async function startMonitoring(customStream = null) {
-    if (isRunning) return true;
+    if (isRunning || isStarting) return isRunning;
+    if (cleanupTimer) { clearTimeout(cleanupTimer); cleanupTimer = 0; stopMonitoring(true); }
+    isStarting = true;
 
-    // Ensure audio engine
-    if (typeof ensureAudioEngine === 'function') {
-      try { await ensureAudioEngine(); } catch {}
-    } else if (typeof window.ensureAudioEngine === 'function') {
-      try { await window.ensureAudioEngine(); } catch {}
-    }
+    try {
+      // Ensure audio engine
+      if (typeof ensureAudioEngine === 'function') {
+        try { await ensureAudioEngine(); } catch {}
+      } else if (typeof window.ensureAudioEngine === 'function') {
+        try { await window.ensureAudioEngine(); } catch {}
+      }
 
-    const ctx = getAudioContext();
-    if (!ctx) {
-      if (typeof toast === 'function') toast('Inicie uma música ou toque na tela para liberar o áudio.');
-      return false;
-    }
-    if (ctx.state === 'suspended') {
-      try { await ctx.resume(); } catch {}
-    }
+      const ctx = getAudioContext();
+      if (!ctx) {
+        if (typeof toast === 'function') toast('Inicie uma música ou toque na tela para liberar o áudio.');
+        return false;
+      }
+      if (ctx.state === 'suspended') {
+        try { await ctx.resume(); } catch {}
+      }
 
-    if (customStream) {
-      activeStream = customStream;
-      isRemoteStream = true;
-    } else {
-      isRemoteStream = false;
-      try {
-        const constraints = {
-          audio: {
-            deviceId: settings.deviceId ? { exact: settings.deviceId } : undefined,
-            echoCancellation: false,
-            noiseSuppression: false,
-            autoGainControl: false,
-            latency: 0
-          },
-          video: false
-        };
+      if (customStream) {
+        activeStream = customStream;
+        isRemoteStream = true;
+      } else {
+        isRemoteStream = false;
+        try {
+          const constraints = {
+            audio: {
+              deviceId: settings.deviceId ? { exact: settings.deviceId } : undefined,
+              echoCancellation: false,
+              noiseSuppression: false,
+              autoGainControl: false
+            },
+            video: false
+          };
 
-        activeStream = await navigator.mediaDevices.getUserMedia(constraints);
-      } catch (err) {
-        console.warn('[VocalMonitor] Falha ao capturar microfone:', err);
-        // Fallback without device constraint if specific device failed
-        if (settings.deviceId) {
-          try {
-            activeStream = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
-          } catch (e) {
+          activeStream = await navigator.mediaDevices.getUserMedia(constraints);
+        } catch (err) {
+          console.warn('[VocalMonitor] Falha ao capturar microfone:', err);
+          if (settings.deviceId) {
+            try {
+              activeStream = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
+            } catch (e) {
+              if (typeof toast === 'function') toast('Não foi possível acessar o microfone. Verifique as permissões.');
+              return false;
+            }
+          } else {
             if (typeof toast === 'function') toast('Não foi possível acessar o microfone. Verifique as permissões.');
             return false;
           }
-        } else {
-          if (typeof toast === 'function') toast('Não foi possível acessar o microfone. Verifique as permissões.');
-          return false;
         }
       }
-    }
 
     try {
       // 1. Source, Noise Gate and Input Gain
       micSource = ctx.createMediaStreamSource(activeStream);
 
       gateAnalyser = ctx.createAnalyser();
-      gateAnalyser.fftSize = 256;
+      gateAnalyser.fftSize = 2048;
+      gateAnalyser.smoothingTimeConstant = 0.25;
 
       gateGain = ctx.createGain();
       gateGain.gain.setValueAtTime(1.0, ctx.currentTime);
@@ -199,10 +203,10 @@
       highPass.frequency.setValueAtTime(isRemoteStream ? 115 : 85, ctx.currentTime);
       highPass.Q.setValueAtTime(0.8, ctx.currentTime);
 
-      // 2.1 Vocal Low-pass filter (eliminates harsh 8-16kHz whistling resonance from smartphone capsules)
+      // 2.1 Vocal Low-pass filter (tames harsh ultrasonic whistles above air shelf without fighting airShelf)
       vocalLowPass = ctx.createBiquadFilter();
       vocalLowPass.type = 'lowpass';
-      vocalLowPass.frequency.setValueAtTime(7800, ctx.currentTime);
+      vocalLowPass.frequency.setValueAtTime(10500, ctx.currentTime);
       vocalLowPass.Q.setValueAtTime(0.7, ctx.currentTime);
 
       // 2.2 Active Anti-Howling Notch Filters (cuts sharp acoustic feedback spikes in danger zone 1.5-5.5kHz)
@@ -227,7 +231,7 @@
       // 4. Air shelf (adds smooth studio polish; softened for phone to prevent feedback)
       airShelf = ctx.createBiquadFilter();
       airShelf.type = 'highshelf';
-      airShelf.frequency.setValueAtTime(9500, ctx.currentTime);
+      airShelf.frequency.setValueAtTime(7500, ctx.currentTime);
       const targetAir = isRemoteStream ? Math.min(1.5, presets[settings.preset]?.air ?? 1.5) : (presets[settings.preset]?.air ?? 2.0);
       airShelf.gain.setValueAtTime(targetAir, ctx.currentTime);
 
@@ -279,20 +283,20 @@
 
       limiter = ctx.createDynamicsCompressor();
       limiter.threshold.setValueAtTime(-1.5, ctx.currentTime);
+      limiter.knee.setValueAtTime(0, ctx.currentTime);
       limiter.ratio.setValueAtTime(20, ctx.currentTime);
       limiter.attack.setValueAtTime(0.002, ctx.currentTime);
       limiter.release.setValueAtTime(0.05, ctx.currentTime);
 
-      // Routing:
-      // Mic -> gateAnalyser (analysis)
-      // Mic -> gateGain -> inputGain -> highPass -> vocalLowPass -> antiHowl1 -> antiHowl2 -> presenceEQ -> airShelf -> compressor
-      micSource.connect(gateAnalyser);
+      // Routing (gateAnalyser taps post-filter/post-notch output so feedback detector sees notch effect):
+      // Mic -> gateGain -> inputGain -> highPass -> vocalLowPass -> antiHowl1 -> antiHowl2 -> gateAnalyser
       micSource.connect(gateGain);
       gateGain.connect(inputGain);
       inputGain.connect(highPass);
       highPass.connect(vocalLowPass);
       vocalLowPass.connect(antiHowl1);
       antiHowl1.connect(antiHowl2);
+      antiHowl2.connect(gateAnalyser);
       antiHowl2.connect(presenceEQ);
       presenceEQ.connect(airShelf);
       airShelf.connect(compressor);
@@ -329,15 +333,18 @@
       return true;
     } catch (err) {
       console.error('[VocalMonitor] Erro ao montar grafo de áudio:', err);
-      stopMonitoring();
+      stopMonitoring(true);
       return false;
+    }
+    } finally {
+      isStarting = false;
     }
   }
 
   function startNoiseGateAndAntiHowl(ctx) {
     if (gateTimer) { clearInterval(gateTimer); gateTimer = null; }
     if (!gateAnalyser || !gateGain) return;
-    const timeDomain = new Uint8Array(gateAnalyser.fftSize);
+    const timeDomain = new Float32Array(gateAnalyser.fftSize);
     const freqDomain = new Uint8Array(gateAnalyser.frequencyBinCount);
     let lastVocalTime = 0;
     const binSize = ctx.sampleRate / gateAnalyser.fftSize;
@@ -348,33 +355,34 @@
 
     let howlCandidate = 0;
     let howlCounter = 0;
+    const notchSlots = [
+      { node: antiHowl1, freq: 0, lastHit: 0 },
+      { node: antiHowl2, freq: 0, lastHit: 0 }
+    ];
 
     gateTimer = setInterval(() => {
       if (!isRunning || !gateAnalyser || !gateGain || ctx.state !== 'running') return;
 
-      // 1. RMS Calculation for Dynamic Noise Gate
-      gateAnalyser.getByteTimeDomainData(timeDomain);
+      // 1. Float32 RMS Calculation for Dynamic Noise Gate (avoids 8-bit 1-LSB chatter floor)
+      gateAnalyser.getFloatTimeDomainData(timeDomain);
       let sumSquares = 0;
       for (let i = 0; i < timeDomain.length; i++) {
-        const norm = (timeDomain[i] - 128) / 128;
-        sumSquares += norm * norm;
+        const sample = timeDomain[i];
+        sumSquares += sample * sample;
       }
       const rms = Math.sqrt(sumSquares / timeDomain.length);
       const now = ctx.currentTime;
 
-      // Threshold: for phone mic, ~ -40dB (RMS ~ 0.009); for PC mic, -44dB (RMS ~ 0.006)
+      // Threshold: phone mic ~ -40dB (RMS ~ 0.009); PC mic ~ -44dB (RMS ~ 0.006)
       const threshold = isRemoteStream ? 0.009 : 0.006;
       if (rms >= threshold) {
         lastVocalTime = now;
         gateGain.gain.setTargetAtTime(1.0, now, 0.006);
-      } else {
-        // Hold for 280ms after last vocal sound before closing gate to preserve word endings
-        if (now - lastVocalTime > 0.280) {
-          gateGain.gain.setTargetAtTime(0.0001, now, 0.045);
-        }
+      } else if (now - lastVocalTime > 0.280) {
+        gateGain.gain.setTargetAtTime(0.0001, now, 0.045);
       }
 
-      // 2. Anti-Howling Feedback Detection (Active Notch Filter)
+      // 2. Anti-Howling Feedback Detection (multi-slot allocation + release after quiet period)
       gateAnalyser.getByteFrequencyData(freqDomain);
       let peakBin = 0, peakVal = 0, sumVal = 0;
       for (let b = minBin; b <= maxBin; b++) {
@@ -387,16 +395,24 @@
       }
       const avgVal = sumVal / (maxBin - minBin + 1);
 
-      // A howl is an intense narrow spike (> 60 above average and > 140 absolute out of 255)
       if (peakVal > 140 && (peakVal - avgVal) > 65) {
-        if (Math.abs(peakBin - howlCandidate) <= 1) {
+        if (Math.abs(peakBin - howlCandidate) <= 2) {
           howlCounter++;
-          if (howlCounter >= 3) { // Persists for ~80ms
+          if (howlCounter >= 3) {
             const detectedFreq = peakBin * binSize;
-            if (antiHowl1 && Math.abs(antiHowl1.frequency.value - detectedFreq) > 80) {
-              antiHowl1.frequency.setTargetAtTime(detectedFreq, now, 0.02);
-            } else if (antiHowl2 && Math.abs(antiHowl2.frequency.value - detectedFreq) > 80) {
-              antiHowl2.frequency.setTargetAtTime(detectedFreq, now, 0.02);
+            const existing = notchSlots.find(s => s.freq > 0 && Math.abs(s.freq - detectedFreq) <= 90);
+            if (existing && existing.node) {
+              existing.lastHit = now;
+              existing.freq = detectedFreq;
+              existing.node.frequency.setTargetAtTime(detectedFreq, now, 0.015);
+            } else {
+              const targetSlot = notchSlots.find(s => s.freq === 0) ||
+                notchSlots.reduce((oldest, slot) => (slot.lastHit < oldest.lastHit ? slot : oldest));
+              if (targetSlot?.node) {
+                targetSlot.freq = detectedFreq;
+                targetSlot.lastHit = now;
+                targetSlot.node.frequency.setTargetAtTime(detectedFreq, now, 0.015);
+              }
             }
             howlCounter = 0;
           }
@@ -407,10 +423,19 @@
       } else {
         howlCounter = 0;
       }
+
+      // Gradually release idle notches after 8 seconds so tone recovers naturally
+      for (const slot of notchSlots) {
+        if (slot.freq > 0 && slot.node && now - slot.lastHit > 8.0) {
+          slot.freq = 0;
+          slot.node.frequency.setTargetAtTime(20, now, 0.12);
+        }
+      }
     }, 28);
   }
 
   function stopMonitoring(instant = false) {
+    if (cleanupTimer) { clearTimeout(cleanupTimer); cleanupTimer = 0; }
     const ctx = getAudioContext();
     if (masterGain && ctx && ctx.state === 'running' && !instant) {
       try {
@@ -420,6 +445,7 @@
     }
 
     const doCleanup = () => {
+      cleanupTimer = 0;
       if (gateTimer) { clearInterval(gateTimer); gateTimer = null; }
       try {
         if (activeStream && !isRemoteStream) {
@@ -435,6 +461,7 @@
         antiHowl1?.disconnect();
         antiHowl2?.disconnect();
         micSource?.disconnect();
+        inputGain?.disconnect();
         highPass?.disconnect();
         presenceEQ?.disconnect();
         airShelf?.disconnect();
@@ -452,12 +479,28 @@
         limiter?.disconnect();
       } catch {}
 
+      micSource = null;
+      inputGain = null;
+      highPass = null;
+      presenceEQ = null;
+      airShelf = null;
+      compressor = null;
+      dryGain = null;
+      reverbSend = null;
+      reverbNode = null;
+      reverbReturn = null;
+      delaySend = null;
+      delayNode = null;
+      delayFeedback = null;
+      delayFilter = null;
+      delayReturn = null;
+      masterGain = null;
+      limiter = null;
       gateGain = null;
       gateAnalyser = null;
       vocalLowPass = null;
       antiHowl1 = null;
       antiHowl2 = null;
-      micSource = null;
       isRunning = false;
       isRemoteStream = false;
       settings.enabled = false;
@@ -468,7 +511,7 @@
     if (instant) {
       doCleanup();
     } else {
-      setTimeout(doCleanup, 40);
+      cleanupTimer = setTimeout(doCleanup, 40);
     }
   }
 
@@ -526,8 +569,10 @@
     const ctx = getAudioContext();
     if (ctx && isRunning) {
       try {
-        if (presenceEQ) presenceEQ.gain.setTargetAtTime(p.presence, ctx.currentTime, 0.03);
-        if (airShelf) airShelf.gain.setTargetAtTime(p.air, ctx.currentTime, 0.03);
+        const presenceVal = isRemoteStream ? Math.min(2.0, p.presence) : p.presence;
+        const airVal = isRemoteStream ? Math.min(1.5, p.air) : p.air;
+        if (presenceEQ) presenceEQ.gain.setTargetAtTime(presenceVal, ctx.currentTime, 0.03);
+        if (airShelf) airShelf.gain.setTargetAtTime(airVal, ctx.currentTime, 0.03);
       } catch {}
     }
     saveSettings();
@@ -539,10 +584,11 @@
     settings.deviceId = deviceId || '';
     saveSettings();
     if (isRunning) {
-      stopMonitoring();
+      stopMonitoring(true);
       await startMonitoring();
     }
   }
+  window.addEventListener('pagehide', () => stopMonitoring(true));
 
   // UI Dialog creation
   let dialog = null;

@@ -182,6 +182,7 @@
     const duration=current?.buffers?.Inst?.duration||0;
     const time=typeof playbackPosition==='function'?playbackPosition():0;
     const remaining=duration-time;
+    if(!$('display')?.classList.contains('show')){ticker.classList.remove('visible');return;}
     const show=duration>15 && remaining<=30 && remaining>=0;
     if(!show){
       ticker.classList.remove('visible');
@@ -189,15 +190,8 @@
     }
     let nextTitle='',nextSinger='',upcomingSingers=[];
     if(typeof remoteSongQueue!=='undefined'&&remoteSongQueue.length>0){
-      let bestItem=remoteSongQueue[0];
-      if(typeof getSingerPerformanceCount==='function'){
-        let minCount=Infinity;
-        for(const item of remoteSongQueue){
-          const sName=typeof item==='object'?(item.singer||'Convidado'):'Convidado';
-          const cnt=getSingerPerformanceCount(sName);
-          if(cnt<minCount){minCount=cnt;bestItem=item;}
-        }
-      }
+      const bestEntry=typeof window.peekNextQueuedEntry==='function'?window.peekNextQueuedEntry():null;
+      const bestItem=bestEntry?remoteSongQueue[bestEntry.index]:remoteSongQueue[0];
       const sId=typeof bestItem==='object'?bestItem.id:bestItem;
       const sObj=songs.find(s=>s.id===sId);
       nextTitle=sObj?sObj.title:'';

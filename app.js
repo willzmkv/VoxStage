@@ -16,10 +16,20 @@ function followingLibrarySongs() {
   const index=ordered.findIndex(song=>song.id===current?.id);
   return index<0?ordered:ordered.slice(index+1);
 }
+const QUEUE_STORAGE_KEY = 'voxstage-queue-state-v1';
 const singerPerformanceHistory = new Map();
 window.singerPerformanceHistory = singerPerformanceHistory;
 let currentSinger = 'Palco';
 window.currentSinger = currentSinger;
+let playGeneration = 0;
+
+function persistQueueState() {
+  try {
+    const history = Array.from(singerPerformanceHistory.entries()).slice(-100);
+    const queue = (typeof remoteSongQueue !== 'undefined' ? remoteSongQueue : []).slice(0, 100);
+    localStorage.setItem(QUEUE_STORAGE_KEY, JSON.stringify({ history, queue }));
+  } catch {}
+}
 
 function getSingerPerformanceCount(singer) {
   if (!singer) return 0;
@@ -31,37 +41,38 @@ function recordSingerPerformance(singer) {
   if (!singer || singer === 'Palco') return;
   const key = String(singer).trim().toLowerCase();
   singerPerformanceHistory.set(key, (singerPerformanceHistory.get(key) || 0) + 1);
+  persistQueueState();
 }
 window.recordSingerPerformance = recordSingerPerformance;
 
-function nextPlaybackSong() {
-  while (remoteSongQueue.length) {
-    let bestIndex = 0;
-    let minSongsSung = Infinity;
-    for (let i = 0; i < remoteSongQueue.length; i++) {
-      const item = remoteSongQueue[i];
-      const songId = typeof item === 'object' ? item.id : item;
-      if (!songs.some(song => song.id === songId && !song.hidden)) continue;
-      const singer = typeof item === 'object' ? (item.singer || 'Convidado') : 'Convidado';
-      const count = getSingerPerformanceCount(singer);
-      if (count < minSongsSung) {
-        minSongsSung = count;
-        bestIndex = i;
-      }
-    }
-    const [chosen] = remoteSongQueue.splice(bestIndex, 1);
-    const id = typeof chosen === 'object' ? chosen.id : chosen;
-    const singer = typeof chosen === 'object' ? (chosen.singer || 'Convidado') : 'Convidado';
-    if (songs.some(song => song.id === id && !song.hidden)) {
-      currentSinger = singer;
-      window.currentSinger = singer;
-      recordSingerPerformance(singer);
-      window.dispatchEvent(new Event('voxstage-queue-changed'));
-      return id;
+function peekNextQueuedEntry() {
+  for (let i = remoteSongQueue.length - 1; i >= 0; i--) {
+    const item = remoteSongQueue[i];
+    const songId = typeof item === 'object' ? item.id : item;
+    if (!songs.some(song => song.id === songId && !song.hidden)) remoteSongQueue.splice(i, 1);
+  }
+  if (!remoteSongQueue.length) return null;
+  let bestIndex = 0;
+  let minSongsSung = Infinity;
+  for (let i = 0; i < remoteSongQueue.length; i++) {
+    const item = remoteSongQueue[i];
+    const singer = typeof item === 'object' ? (item.singer || 'Convidado') : 'Convidado';
+    const count = getSingerPerformanceCount(singer);
+    if (count < minSongsSung) {
+      minSongsSung = count;
+      bestIndex = i;
     }
   }
-  currentSinger = 'Palco';
-  window.currentSinger = currentSinger;
+  const chosen = remoteSongQueue[bestIndex];
+  const id = typeof chosen === 'object' ? chosen.id : chosen;
+  const singer = typeof chosen === 'object' ? (chosen.singer || 'Convidado') : 'Convidado';
+  return { index: bestIndex, id, singer };
+}
+window.peekNextQueuedEntry = peekNextQueuedEntry;
+
+function nextPlaybackSong() {
+  const next = peekNextQueuedEntry();
+  if (next) return next.id;
   return followingLibrarySongs()[0]?.id || null;
 }
 function addToPlaybackQueue(id, singer = 'Palco') {
@@ -72,6 +83,7 @@ function addToPlaybackQueue(id, singer = 'Palco') {
     return;
   }
   remoteSongQueue.push({ id, singer: singer || 'Palco', time: Date.now() });
+  persistQueueState();
   window.dispatchEvent(new Event('voxstage-queue-changed'));
   toast('Música adicionada à fila.');
 }
@@ -1553,7 +1565,7 @@ function startAudioSources(offset = playbackBase) {
   output.gain.setValueAtTime(0, audioContext.currentTime);
   output.gain.linearRampToValueAtTime(1, startAt + .025);
   output.connect(audioContext.destination);
-  current.engine = {sources: {}, gains: {}, output, speed: adjusted ? playbackSpeed : 1, latencySeconds: adjusted ? .25 : 0};
+  current.engine = {sources: {}, gains: {}, output, speed: adjusted ? playbackSpeed : 1, latencySeconds: adjusted ? .12 : 0};
   let destination = output;
   if (adjusted) {
     const processor = new AudioWorkletNode(audioContext, 'soundtouch-processor', {numberOfInputs:1,numberOfOutputs:1,outputChannelCount:[2]});
@@ -1617,13 +1629,15 @@ async function finishPlayback() {
   syncUi();
 
   const scoredResult = window.lastScoredPerformance;
-  const isScored = Boolean(scoredResult && (Date.now() - (scoredResult.endedAt || 0) < 4000));
+  const isScored = Boolean(scoredResult && !scoredResult.partial && (Date.now() - (scoredResult.endedAt || 0) < 4000));
   window.lastScoredPerformance = null;
 
   if (!manualSyncState && isScored && typeof showStageScoreboard === 'function') {
+    const myGen = playGeneration;
     const finishedSong = current;
     const finishedSinger = currentSinger;
-    const nextId = nextPlaybackSong();
+    const nextEntry = peekNextQueuedEntry();
+    const nextId = nextEntry ? nextEntry.id : (followingLibrarySongs()[0]?.id || null);
     const nextSongObj = nextId ? songs.find(s => s.id === nextId) : null;
     await showStageScoreboard({
       song: finishedSong,
@@ -1632,7 +1646,8 @@ async function finishPlayback() {
       nextId,
       nextSong: nextSongObj
     });
-    if (nextId) { void playSong(nextId); return; }
+    if (myGen !== playGeneration) return;
+    if (nextId) { void playSong(nextId, nextEntry?.singer || null); return; }
     if (presentationDevice === 'tv') window.dispatchEvent(new Event('voxstage-tv-song-ended'));
     return;
   }
@@ -1646,30 +1661,45 @@ async function finishPlayback() {
     });
   } catch {}
 
-  const nextId = !manualSyncState && nextPlaybackSong();
-  if (nextId) { void playSong(nextId); return; }
+  const nextEntry = !manualSyncState ? peekNextQueuedEntry() : null;
+  const nextId = !manualSyncState ? (nextEntry ? nextEntry.id : (followingLibrarySongs()[0]?.id || null)) : null;
+  if (nextId) { void playSong(nextId, nextEntry?.singer || null); return; }
   if (presentationDevice==='tv' && !manualSyncState) window.dispatchEvent(new Event('voxstage-tv-song-ended'));
 }
 
 const remoteSongQueue = [];
 window.remoteSongQueue = remoteSongQueue;
+try {
+  const savedQueue = JSON.parse(localStorage.getItem(QUEUE_STORAGE_KEY) || 'null');
+  if (Array.isArray(savedQueue?.history)) {
+    for (const [k, v] of savedQueue.history) {
+      if (typeof k === 'string' && Number.isFinite(v) && v > 0) singerPerformanceHistory.set(k, v);
+    }
+  }
+  if (Array.isArray(savedQueue?.queue)) {
+    for (const entry of savedQueue.queue) {
+      if (entry && typeof entry === 'object' && typeof entry.id === 'string') {
+        remoteSongQueue.push({ id: entry.id, singer: entry.singer || 'Convidado', time: entry.time || Date.now() });
+      }
+    }
+  }
+} catch {}
 async function enqueueRemoteSong(songId, singerName = 'Convidado') {
   if (!songId || !songs.some(song => song.id === songId && !song.hidden)) return;
   const exists = current?.id === songId || remoteSongQueue.some(item => (typeof item === 'object' ? item.id : item) === songId);
   if (exists) return;
   if (!playing || !current) {
-    currentSinger = singerName;
-    window.currentSinger = singerName;
-    recordSingerPerformance(singerName);
     await playSong(songId, singerName);
     return;
   }
   remoteSongQueue.push({ id: songId, singer: singerName, time: Date.now() });
+  persistQueueState();
   window.dispatchEvent(new Event('voxstage-queue-changed'));
   toast(`Adicionada à fila (${remoteSongQueue.length}): ${singerName}.`);
 }
 
 stopSong = function () {
+  playGeneration++;
   window.dispatchEvent(new CustomEvent('voxstage-score-playback', {detail:{type:'stop'}}));
   if (typeof manualSyncState !== 'undefined' && manualSyncState) {manualSyncReturn=null;$('closeManualSync').click();}
   stopPlaybackUiLoop();
@@ -2592,15 +2622,18 @@ async function useLyricCandidate(matchOrIndex, context = lyricsDialogContext) {
 playSong = async function (id, optionalSinger = null) {
   const song = songs.find(item => item.id === id); if (!song) return;
   stopSong();
+  const myGen = ++playGeneration;
   window.lastScoredPerformance = null;
   const queueIdx = remoteSongQueue.findIndex(item => (typeof item === 'object' ? item.id : item) === id);
   if (queueIdx >= 0) {
-    const item = remoteSongQueue.splice(queueIdx, 1)[0];
-    if (typeof item === 'object' && item.singer) {
-      currentSinger = item.singer;
-    }
+    const [item] = remoteSongQueue.splice(queueIdx, 1);
+    currentSinger = (typeof item === 'object' && item.singer) ? item.singer : (optionalSinger || 'Convidado');
+    persistQueueState();
+    window.dispatchEvent(new Event('voxstage-queue-changed'));
   } else if (optionalSinger) {
     currentSinger = optionalSinger;
+  } else {
+    currentSinger = 'Palco';
   }
   window.currentSinger = currentSinger;
   recordSingerPerformance(currentSinger);
@@ -2642,9 +2675,10 @@ playSong = async function (id, optionalSinger = null) {
   try {
     toast('Preparando os stems…');
     await ensureAudioEngine();
+    if (myGen !== playGeneration || current?.id !== song.id) return;
     const files = [['Inst', song.inst || song.source], ['Lead', song.lead], ['Back', song.back]].filter(([, filename]) => filename);
     const decoded = await Promise.all(files.map(([, filename]) => decodeStem(filename)));
-    if (current?.id !== song.id) return;
+    if (myGen !== playGeneration || current?.id !== song.id) return;
     files.forEach(([key], index) => { current.buffers[key] = decoded[index]; });
     if (!current.buffers.Inst) throw new Error('Esta faixa não tem instrumental.');
     updateManualSilenceControls();
@@ -2653,7 +2687,7 @@ playSong = async function (id, optionalSinger = null) {
     if (typeof showStageIntroSplash === 'function' && !manualSyncState) {
       await showStageIntroSplash(current, currentSinger);
     }
-    if (current?.id !== song.id) return;
+    if (myGen !== playGeneration || current?.id !== song.id) return;
     startAudioSources(0);
   } catch (error) {
     console.error('Falha ao preparar o motor de áudio', error);
@@ -4565,9 +4599,6 @@ async function pollRemoteHost() {
       if (item.action === 'play') {
         if (item.songId) {
           const singer = item.singerName || 'Convidado';
-          currentSinger = singer;
-          window.currentSinger = singer;
-          recordSingerPerformance(singer);
           await playSong(item.songId, singer);
         } else if (!playing) toggle();
       }
@@ -4590,6 +4621,29 @@ if (!mobileNative || androidTv) setInterval(() => { if (!androidTv || remoteInfo
 let hostWebRtcPeer = null;
 let hostWebRtcBusy = false;
 let currentOfferId = null;
+let hostOfferStartedAt = 0;
+
+function teardownHostWebRtcPeer(notifyDisconnect = false) {
+  if (hostWebRtcPeer) {
+    try {
+      hostWebRtcPeer.onconnectionstatechange = null;
+      hostWebRtcPeer.onicecandidate = null;
+      hostWebRtcPeer.ontrack = null;
+      hostWebRtcPeer.close();
+    } catch {}
+    hostWebRtcPeer = null;
+  }
+  const webrtcSink = document.getElementById('webrtcAudioSink');
+  if (webrtcSink) {
+    try { webrtcSink.pause(); webrtcSink.srcObject = null; } catch {}
+  }
+  currentOfferId = null;
+  hostOfferStartedAt = 0;
+  if (notifyDisconnect && window.VoxStageVocalMonitor?.isRemoteStream) {
+    window.VoxStageVocalMonitor.stop();
+    toast('Microfone do celular desconectado.');
+  }
+}
 
 function waitForHostIce(pc, maxWaitMs = 800) {
   if (pc.iceGatheringState === 'complete') return Promise.resolve();
@@ -4618,108 +4672,102 @@ async function checkWebRtcMicrophone() {
   try {
     const session = await api('/api/remote/webrtc/session');
     if (!session || !session.active || !session.hasOffer || !session.offerId) {
-      if (hostWebRtcPeer) {
-        try { hostWebRtcPeer.close(); } catch {}
-        hostWebRtcPeer = null;
-        currentOfferId = null;
-        if (window.VoxStageVocalMonitor?.isRemoteStream) {
-          window.VoxStageVocalMonitor.stop();
-          toast('Microfone do celular desconectado.');
-        }
-      }
+      if (hostWebRtcPeer) teardownHostWebRtcPeer(true);
       return;
     }
 
-    // If hostWebRtcPeer is already active for this exact session offerId, DO NOT TEAR IT DOWN!
     if (hostWebRtcPeer && currentOfferId === session.offerId) {
       const conn = hostWebRtcPeer.connectionState;
       const ice = hostWebRtcPeer.iceConnectionState;
-      const isAlive = (conn === 'connected' || conn === 'connecting' || conn === 'new' || ice === 'checking' || ice === 'connected' || ice === 'completed');
-      if (isAlive) {
+      const failed = conn === 'failed' || conn === 'closed' || ice === 'failed' || ice === 'closed';
+      const stalledConnecting = (conn === 'new' || conn === 'connecting' || ice === 'checking') && (Date.now() - hostOfferStartedAt > 12000);
+      const staleDisconnected = conn === 'disconnected' && (Date.now() - hostOfferStartedAt > 16000);
+      if (!failed && !stalledConnecting && !staleDisconnected) {
         return;
       }
     }
 
     hostWebRtcBusy = true;
-    currentOfferId = session.offerId;
-
+    const targetOfferId = session.offerId;
     const { offer, candidates = [] } = await api('/api/remote/webrtc/offer');
-    if (!offer) { hostWebRtcBusy = false; return; }
+    if (!offer) return;
 
-    if (hostWebRtcPeer) {
-      try { hostWebRtcPeer.close(); } catch {}
-      hostWebRtcPeer = null;
-    }
+    teardownHostWebRtcPeer(false);
 
-    const pc = new RTCPeerConnection({
-      iceServers: [{ urls: 'stun:stun.l.google.com:19302' }]
-    });
-    hostWebRtcPeer = pc;
+    const pc = new RTCPeerConnection({ iceServers: [] });
+    let committed = false;
 
-    pc.onconnectionstatechange = () => {
-      if (pc.connectionState === 'failed' || pc.connectionState === 'closed') {
-        if (currentOfferId === session.offerId) currentOfferId = null;
-        if (window.VoxStageVocalMonitor?.isRemoteStream) {
-          window.VoxStageVocalMonitor.stop();
+    try {
+      pc.onconnectionstatechange = () => {
+        if (pc.connectionState === 'failed' || pc.connectionState === 'closed') {
+          if (hostWebRtcPeer === pc) teardownHostWebRtcPeer(false);
         }
-      }
-    };
+      };
 
-    const hostCandidates = [];
-    pc.onicecandidate = event => {
-      if (event.candidate) {
-        hostCandidates.push(event.candidate.toJSON());
-        void api('/api/remote/webrtc/candidate', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ role: 'host', candidate: event.candidate.toJSON() })
-        }).catch(() => {});
-      }
-    };
+      const hostCandidates = [];
+      pc.onicecandidate = event => {
+        if (event.candidate) {
+          hostCandidates.push(event.candidate.toJSON());
+          void api('/api/remote/webrtc/candidate', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ role: 'host', offerId: targetOfferId, candidate: event.candidate.toJSON() })
+          }).catch(() => {});
+        }
+      };
 
-    pc.ontrack = event => {
-      const remoteStream = (event.streams && event.streams[0]) ? event.streams[0] : new MediaStream([event.track]);
-      if (remoteStream) {
-        // Keep an audio element sink to ensure Chromium's WebRtcAudioRenderer decodes RTP Opus audio
-        let webrtcSink = document.getElementById('webrtcAudioSink');
-        if (!webrtcSink) {
-          webrtcSink = document.createElement('audio');
-          webrtcSink.id = 'webrtcAudioSink';
-          webrtcSink.autoplay = true;
+      pc.ontrack = event => {
+        const remoteStream = (event.streams && event.streams[0]) ? event.streams[0] : new MediaStream([event.track]);
+        if (remoteStream) {
+          let webrtcSink = document.getElementById('webrtcAudioSink');
+          if (!webrtcSink) {
+            webrtcSink = document.createElement('audio');
+            webrtcSink.id = 'webrtcAudioSink';
+            webrtcSink.autoplay = true;
+            webrtcSink.muted = true;
+            webrtcSink.style.display = 'none';
+            document.body.appendChild(webrtcSink);
+          }
+          webrtcSink.srcObject = remoteStream;
           webrtcSink.muted = true;
-          webrtcSink.style.display = 'none';
-          document.body.appendChild(webrtcSink);
-        }
-        webrtcSink.srcObject = remoteStream;
-        webrtcSink.muted = true;
-        webrtcSink.play().catch(() => {});
+          webrtcSink.play().catch(() => {});
 
-        if (window.VoxStageVocalMonitor) {
-          window.VoxStageVocalMonitor.connectRemoteStream(remoteStream);
-          toast('🎤 Microfone do Celular Conectado ao Retorno!');
+          if (window.VoxStageVocalMonitor) {
+            window.VoxStageVocalMonitor.connectRemoteStream(remoteStream);
+            toast('🎤 Microfone do Celular Conectado ao Retorno!');
+          }
         }
+      };
+
+      await pc.setRemoteDescription(new RTCSessionDescription(offer));
+      for (const c of candidates) {
+        try { await pc.addIceCandidate(new RTCIceCandidate(c)); } catch {}
       }
-    };
 
-    await pc.setRemoteDescription(new RTCSessionDescription(offer));
-    for (const c of candidates) {
-      try { await pc.addIceCandidate(new RTCIceCandidate(c)); } catch {}
+      const answer = await pc.createAnswer();
+      await pc.setLocalDescription(answer);
+      await waitForHostIce(pc, 800);
+
+      const fullAnswerSdp = pc.localDescription ? { sdp: pc.localDescription.sdp, type: pc.localDescription.type } : { sdp: answer.sdp, type: answer.type };
+
+      await api('/api/remote/webrtc/answer', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          offerId: targetOfferId,
+          answer: fullAnswerSdp,
+          candidates: hostCandidates
+        })
+      });
+      hostWebRtcPeer = pc;
+      currentOfferId = targetOfferId;
+      hostOfferStartedAt = Date.now();
+      committed = true;
+    } finally {
+      if (!committed) {
+        try { pc.close(); } catch {}
+      }
     }
-
-    const answer = await pc.createAnswer();
-    await pc.setLocalDescription(answer);
-    await waitForHostIce(pc, 800);
-
-    const fullAnswerSdp = pc.localDescription ? { sdp: pc.localDescription.sdp, type: pc.localDescription.type } : { sdp: answer.sdp, type: answer.type };
-
-    await api('/api/remote/webrtc/answer', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        answer: fullAnswerSdp,
-        candidates: hostCandidates
-      })
-    });
   } catch (err) {
     console.warn('[WebRTC Mic Host]', err);
   } finally {
@@ -5070,7 +5118,8 @@ lyricBehaviorStyle.textContent=`.profanity-picker-dialog{z-index:60}.lyric-word.
 document.head.append(lyricBehaviorStyle);
 const uiTextNodes = new WeakMap(), uiAttributeValues = new WeakMap();
 const uiAttributes = ['title','placeholder','aria-label','aria-description','alt'];
-const userSuppliedText = '#stageSongTitle,#stageSongArtist,#menuTvTitle,#menuTvArtist,.menu-queue-song,.menu-now-song,.track-title,.track-artist,.now-title,.now-sub,#dispTrack,.lyric-current-line,.lyric-word,.lyric-parallel-phrase,.lyric-backing-line,.second-lyric-word,.profanity-phrase,.manual-sync-context,.manual-sync-current,.manual-sync-picker,.file-name,.youtube-result strong,.youtube-result-artist,.youtube-result-album,.artwork-meta strong,.artwork-meta small';
+window.getInterfaceLanguage = () => interfaceLanguage;
+const userSuppliedText = '#stageSongTitle,#stageSongArtist,#menuTvTitle,#menuTvArtist,.menu-queue-song,.menu-now-song,.track-title,.track-artist,.now-title,.now-sub,#dispTrack,.lyric-current-line,.lyric-word,.lyric-parallel-phrase,.lyric-backing-line,.second-lyric-word,.profanity-phrase,.manual-sync-context,.manual-sync-current,.manual-sync-picker,.file-name,.youtube-result strong,.youtube-result-artist,.youtube-result-album,.artwork-meta strong,.artwork-meta small,#introSingerName,#introSongTitle,#introSongArtist,#scoreboardSongTitle,#scoreboardSingerTag,#stageNextUpTicker,.remote-request,#pcSyncSongs,#mobileSendSongs,#lyricsResults';
 Object.assign(englishUiCopy, {
   'VOXSTAGE · CONFIGURAÇÃO INICIAL':'VOXSTAGE · FIRST-TIME SETUP',
   'Prepare os recursos opcionais':'Set up optional features',
