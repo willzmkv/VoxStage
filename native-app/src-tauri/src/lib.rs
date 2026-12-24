@@ -1170,8 +1170,18 @@ struct BackendProcess(Mutex<Option<Child>>);
 
 #[cfg(all(not(mobile), any(not(debug_assertions), feature = "desktop-standalone")))]
 struct RustDesktopServer {
-    _runtime: tokio::runtime::Runtime,
+    runtime: tokio::runtime::Runtime,
     _handle: remote_server::HostHandle,
+    sidecar: Option<std::sync::Arc<sidecar::SidecarClient>>,
+}
+
+#[cfg(all(not(mobile), any(not(debug_assertions), feature = "desktop-standalone")))]
+impl Drop for RustDesktopServer {
+    fn drop(&mut self) {
+        if let Some(sc) = self.sidecar.take() {
+            let _ = self.runtime.block_on(sc.shutdown());
+        }
+    }
 }
 
 #[cfg(not(mobile))]
@@ -1214,16 +1224,28 @@ fn start_rust_desktop_server(app: &tauri::App) -> Result<RustDesktopServer, Box<
         APP_PORT
     )
     .parse()?;
-    let config_path = data_dir.join("mvsep-config.json");
-    let hook: remote_server::MvsepSaveHook = std::sync::Arc::new(move |token: String| {
+    let config_path_save = data_dir.join("mvsep-config.json");
+    let config_path_read = config_path_save.clone();
+    let save_hook: remote_server::MvsepSaveHook = std::sync::Arc::new(move |token: String| {
         #[cfg(windows)]
         {
-            secrets::save_mvsep_token(&config_path, &token)
+            secrets::save_mvsep_token(&config_path_save, &token)
         }
         #[cfg(not(windows))]
         {
-            let _ = (&config_path, token);
+            let _ = (&config_path_save, token);
             Err("Armazenamento seguro ainda não disponível nesta plataforma.".to_string())
+        }
+    });
+    let read_hook: remote_server::MvsepReadHook = std::sync::Arc::new(move || {
+        #[cfg(windows)]
+        {
+            secrets::read_mvsep_token(&config_path_read)
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = &config_path_read;
+            Ok(None)
         }
     });
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -1231,6 +1253,23 @@ fn start_rust_desktop_server(app: &tauri::App) -> Result<RustDesktopServer, Box<
         .enable_all()
         .thread_name("voxstage-desktop-axum")
         .build()?;
+    let sidecar_script = resources.join("sidecar.py");
+    let bundled_python = resources.join("python/python.exe");
+    let python_exe = if cfg!(windows) && bundled_python.is_file() {
+        Some(bundled_python)
+    } else if cfg!(windows) {
+        Some(PathBuf::from("python"))
+    } else {
+        Some(PathBuf::from("python3"))
+    };
+    let sc = if sidecar_script.is_file() {
+        python_exe.and_then(|py| {
+            let _enter = runtime.enter();
+            sidecar::SidecarClient::spawn(&py, &sidecar_script, &resources, &data_dir).ok()
+        })
+    } else {
+        None
+    };
     let config = remote_server::HostConfig {
         data_dir,
         host_type: "pc".to_string(),
@@ -1238,12 +1277,15 @@ fn start_rust_desktop_server(app: &tauri::App) -> Result<RustDesktopServer, Box<
         remote_html,
         static_root: Some(resources),
         allow_loopback_admin: true,
-        on_save_mvsep_key: Some(hook),
+        on_save_mvsep_key: Some(save_hook),
+        on_read_mvsep_key: Some(read_hook),
+        sidecar: sc.clone(),
     };
     let handle = runtime.block_on(remote_server::start_listener(bind, config))?;
     Ok(RustDesktopServer {
-        _runtime: runtime,
+        runtime,
         _handle: handle,
+        sidecar: sc,
     })
 }
 

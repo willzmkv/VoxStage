@@ -47,6 +47,8 @@ async fn ensure_started(app: &AppHandle) -> Result<HostHandle, String> {
         static_root: None,
         allow_loopback_admin: false,
         on_save_mvsep_key: Some(hook),
+        on_read_mvsep_key: None,
+        sidecar: None,
     };
     let handle = runtime
         .spawn(async move { remote_server::start_listener(bind, config).await })

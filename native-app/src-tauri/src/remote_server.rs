@@ -20,7 +20,7 @@ use axum::{
     http::{header, HeaderMap, HeaderValue, StatusCode},
     middleware::{self, Next},
     response::{Html, IntoResponse, Response},
-    routing::{get, post, put},
+    routing::{delete, get, post, put},
     Json, Router,
 };
 use futures_util::{SinkExt, StreamExt};
@@ -34,6 +34,21 @@ use tokio::{
 };
 
 use super::phone_microphone::Microphone;
+use super::sidecar::SidecarClient;
+
+const STATIC_ROOT_FILES: [&str; 26] = [
+    "index.html", "remote.html", "build-info.js", "build-info.json",
+    "qr-code.js", "lyrics-model.js", "interface-bootstrap.js",
+    "app.js", "auto-sync.js", "vocal-fx.js", "scoring.js", "scoring.css",
+    "microphone-input.js", "phone-microphone.js", "onboarding.js", "onboarding.css",
+    "android-tv.js", "android-tv.css", "menu-shell.js", "menu-shell.css",
+    "menu-pages.js", "menu-pages.css", "stage-shell.js", "stage-shell.css",
+    "stage-celebration.js", "mobile-stage.css",
+];
+
+const MAX_LIBRARY_POST_BYTES: usize = 10 * 1024 * 1024;
+const MAX_ALIGN_JOBS: usize = 32;
+const ALIGN_JOB_TTL_SECS: f64 = 900.0;
 
 pub const MEDIA_KEYS: [&str; 7] = [
     "source",
@@ -73,6 +88,7 @@ const MAX_ICE_CANDIDATES: usize = 64;
 const WEBRTC_OWNER_LEASE_SECS: f64 = 15.0;
 
 pub type MvsepSaveHook = Arc<dyn Fn(String) -> Result<(), String> + Send + Sync>;
+pub type MvsepReadHook = Arc<dyn Fn() -> Result<Option<String>, String> + Send + Sync>;
 
 pub struct HostConfig {
     pub data_dir: PathBuf,
@@ -82,6 +98,8 @@ pub struct HostConfig {
     pub static_root: Option<PathBuf>,
     pub allow_loopback_admin: bool,
     pub on_save_mvsep_key: Option<MvsepSaveHook>,
+    pub on_read_mvsep_key: Option<MvsepReadHook>,
+    pub sidecar: Option<Arc<SidecarClient>>,
 }
 
 #[derive(Clone)]
@@ -113,12 +131,15 @@ pub struct ServerState {
     static_root: Option<PathBuf>,
     allow_loopback_admin: bool,
     on_save_mvsep_key: Option<MvsepSaveHook>,
+    on_read_mvsep_key: Option<MvsepReadHook>,
+    sidecar: Option<Arc<SidecarClient>>,
     token: RwLock<String>,
     address: RwLock<String>,
     playback_state: RwLock<Value>,
     commands: Mutex<Vec<Value>>,
     requests: Mutex<Vec<Value>>,
     transfers: Mutex<HashMap<String, TransferEntry>>,
+    align_jobs: Mutex<HashMap<String, Value>>,
     webrtc: Mutex<WebRtcSession>,
     microphone: StdMutex<Microphone>,
     library_lock: Mutex<()>,
@@ -275,12 +296,15 @@ impl ServerState {
             static_root: config.static_root,
             allow_loopback_admin: config.allow_loopback_admin,
             on_save_mvsep_key: config.on_save_mvsep_key,
+            on_read_mvsep_key: config.on_read_mvsep_key,
+            sidecar: config.sidecar,
             token: RwLock::new(new_token()),
             address: RwLock::new(addr),
             playback_state: RwLock::new(initial_state),
             commands: Mutex::new(Vec::new()),
             requests: Mutex::new(Vec::new()),
             transfers: Mutex::new(HashMap::new()),
+            align_jobs: Mutex::new(HashMap::new()),
             webrtc: Mutex::new(WebRtcSession::default()),
             microphone: StdMutex::new(Microphone::default()),
             library_lock: Mutex::new(()),
@@ -1655,6 +1679,508 @@ async fn handle_admin_request_decision(
     loopback_admin(state, addr, &path, "POST", Some(body)).await
 }
 
+fn check_loopback_origin(headers: &HeaderMap, require_json: bool) -> Result<(), Response> {
+    if let Some(origin) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) {
+        let host = origin
+            .split("://")
+            .nth(1)
+            .unwrap_or(origin)
+            .split('/')
+            .next()
+            .unwrap_or_default();
+        let host_only = if host.starts_with('[') {
+            host.split(']').next().unwrap_or_default().trim_start_matches('[')
+        } else {
+            host.split(':').next().unwrap_or_default()
+        };
+        if !matches!(host_only.to_ascii_lowercase().as_str(), "localhost" | "127.0.0.1" | "::1") {
+            return Err(json_error(StatusCode::FORBIDDEN, "Origem da requisição não permitida."));
+        }
+        if require_json {
+            let ctype = headers
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .split(';')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
+            if ctype != "application/json" {
+                return Err(json_error(
+                    StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                    "Content-Type inválido. Use application/json.",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn valid_song_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 80
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+async fn handle_desktop_library_post(
+    State(state): State<Arc<ServerState>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if !state.allow_loopback_admin || !is_loopback_ip(addr.ip()) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    if let Err(resp) = check_loopback_origin(&headers, true) {
+        return resp;
+    }
+    if body.is_empty() || body.len() > MAX_LIBRARY_POST_BYTES {
+        return json_error(StatusCode::BAD_REQUEST, "Payload da biblioteca inválido ou grande demais.");
+    }
+    let Ok(item) = serde_json::from_slice::<Value>(&body) else {
+        return json_error(StatusCode::BAD_REQUEST, "JSON inválido.");
+    };
+    let Some(song_id) = item.get("id").and_then(|v| v.as_str()).filter(|id| valid_song_id(id)) else {
+        return json_error(StatusCode::BAD_REQUEST, "Invalid song metadata");
+    };
+    for key in MEDIA_KEYS {
+        match item.get(key) {
+            None | Some(Value::Null) => continue,
+            Some(Value::String(name)) if name.is_empty() || valid_safe_media_name(name) => continue,
+            _ => return json_error(StatusCode::BAD_REQUEST, format!("Invalid media filename for {key}")),
+        }
+    }
+    let _guard = state.library_lock.lock().await;
+    let mut library = match state.read_library_raw().await {
+        Ok(items) => items,
+        Err(err) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, err),
+    };
+    let previous = library.iter().find(|s| s["id"] == song_id).cloned();
+    library.retain(|s| s["id"] != song_id);
+    library.push(item.clone());
+    if let Err(err) = state.write_library_atomic(&library).await {
+        return json_error(StatusCode::INTERNAL_SERVER_ERROR, err);
+    }
+    if let Some(prev) = previous {
+        let still_used: HashSet<String> = library
+            .iter()
+            .flat_map(|s| MEDIA_KEYS.iter().filter_map(move |k| s[*k].as_str().map(str::to_owned)))
+            .collect();
+        for key in MEDIA_KEYS {
+            if let Some(old_name) = prev[key].as_str() {
+                if !still_used.contains(old_name) && valid_safe_media_name(old_name) {
+                    let _ = fs::remove_file(state.music_dir().join(old_name)).await;
+                }
+            }
+        }
+    }
+    (StatusCode::CREATED, Json(item)).into_response()
+}
+
+async fn handle_desktop_library_delete(
+    State(state): State<Arc<ServerState>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    AxumPath(song_id): AxumPath<String>,
+) -> Response {
+    if !state.allow_loopback_admin || !is_loopback_ip(addr.ip()) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    if let Err(resp) = check_loopback_origin(&headers, false) {
+        return resp;
+    }
+    if uuid::Uuid::parse_str(&song_id).is_err() {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    let _guard = state.library_lock.lock().await;
+    let mut library = match state.read_library_raw().await {
+        Ok(items) => items,
+        Err(err) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, err),
+    };
+    let removed: Vec<Value> = library
+        .iter()
+        .filter(|s| s["id"] == song_id)
+        .cloned()
+        .collect();
+    library.retain(|s| s["id"] != song_id);
+    if let Err(err) = state.write_library_atomic(&library).await {
+        return json_error(StatusCode::INTERNAL_SERVER_ERROR, err);
+    }
+    let still_used: HashSet<String> = library
+        .iter()
+        .flat_map(|s| MEDIA_KEYS.iter().filter_map(move |k| s[*k].as_str().map(str::to_owned)))
+        .collect();
+    for song in removed {
+        for key in MEDIA_KEYS {
+            if let Some(name) = song[key].as_str() {
+                if !still_used.contains(name) && valid_safe_media_name(name) {
+                    let _ = fs::remove_file(state.music_dir().join(name)).await;
+                }
+            }
+        }
+    }
+    Json(json!({ "deleted": song_id })).into_response()
+}
+
+async fn handle_desktop_file_put(
+    State(state): State<Arc<ServerState>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    AxumPath(name): AxumPath<String>,
+    body: axum::body::Body,
+) -> Response {
+    if !state.allow_loopback_admin || !is_loopback_ip(addr.ip()) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    if let Err(resp) = check_loopback_origin(&headers, false) {
+        return resp;
+    }
+    if !valid_safe_media_name(&name) {
+        return json_error(StatusCode::BAD_REQUEST, "Invalid file name");
+    }
+    let music = state.music_dir();
+    let _ = fs::create_dir_all(&music).await;
+    let temp = music.join(format!(".{name}.{}.part", uuid::Uuid::new_v4().simple()));
+    let mut stream = body.into_data_stream();
+    let mut total = 0u64;
+    let write_res: Result<(), String> = async {
+        let mut out = OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&temp)
+            .await
+            .map_err(|e| e.to_string())?;
+        while let Some(chunk) = stream.next().await {
+            let bytes = chunk.map_err(|e| e.to_string())?;
+            total = total.saturating_add(bytes.len() as u64);
+            if total > MAX_MEDIA_BYTES {
+                return Err("File exceeds 2 GB".to_string());
+            }
+            out.write_all(&bytes).await.map_err(|e| e.to_string())?;
+        }
+        out.flush().await.map_err(|e| e.to_string())?;
+        if total == 0 {
+            return Err("File is empty".to_string());
+        }
+        drop(out);
+        fs::rename(&temp, music.join(&name))
+            .await
+            .map_err(|e| e.to_string())
+    }
+    .await;
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&temp).await;
+        let status = if err.contains("exceeds") {
+            StatusCode::PAYLOAD_TOO_LARGE
+        } else {
+            StatusCode::BAD_REQUEST
+        };
+        return json_error(status, err);
+    }
+    (StatusCode::CREATED, Json(json!({ "name": name }))).into_response()
+}
+
+async fn handle_desktop_mvsep_get(
+    State(state): State<Arc<ServerState>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+) -> Response {
+    if !state.allow_loopback_admin || !is_loopback_ip(addr.ip()) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let configured = match state.on_read_mvsep_key.clone() {
+        Some(hook) => tokio::task::spawn_blocking(move || hook())
+            .await
+            .ok()
+            .and_then(|r| r.ok())
+            .flatten()
+            .is_some(),
+        None => false,
+    };
+    Json(json!({ "configured": configured })).into_response()
+}
+
+async fn handle_desktop_mvsep_post(
+    State(state): State<Arc<ServerState>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    if !state.allow_loopback_admin || !is_loopback_ip(addr.ip()) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    if let Err(resp) = check_loopback_origin(&headers, true) {
+        return resp;
+    }
+    let Some(hook) = state.on_save_mvsep_key.clone() else {
+        return json_error(StatusCode::NOT_IMPLEMENTED, "Armazenamento MVSep indisponível.");
+    };
+    let token = body["token"].as_str().unwrap_or_default().trim().to_string();
+    if !token.is_empty() && (token.len() < 12 || token.len() > 300 || token.chars().any(char::is_whitespace)) {
+        return json_error(StatusCode::BAD_REQUEST, "A chave MVSep parece inválida.");
+    }
+    let configured = !token.is_empty();
+    match tokio::task::spawn_blocking(move || hook(token)).await {
+        Ok(Ok(())) => Json(json!({ "configured": configured })).into_response(),
+        Ok(Err(err)) => json_error(StatusCode::BAD_REQUEST, err),
+        Err(err) => json_error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
+    }
+}
+
+async fn handle_desktop_youtube_status(
+    State(state): State<Arc<ServerState>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+) -> Response {
+    if !state.allow_loopback_admin || !is_loopback_ip(addr.ip()) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let Some(sidecar) = state.sidecar.clone() else {
+        return Json(json!({ "ready": false, "installed": false, "sidecar": false })).into_response();
+    };
+    match sidecar.call("ping", json!({}), Duration::from_secs(5)).await {
+        Ok(data) => Json(json!({
+            "ready": data["ytDlpAvailable"] == true,
+            "installed": data["ytDlpAvailable"] == true,
+            "whisperAvailable": data["whisperAvailable"] == true,
+            "sidecar": true,
+        }))
+        .into_response(),
+        Err(err) => json_error(StatusCode::SERVICE_UNAVAILABLE, err),
+    }
+}
+
+async fn handle_desktop_youtube_search(
+    State(state): State<Arc<ServerState>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    if !state.allow_loopback_admin || !is_loopback_ip(addr.ip()) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    if let Err(resp) = check_loopback_origin(&headers, true) {
+        return resp;
+    }
+    let Some(sidecar) = state.sidecar.clone() else {
+        return json_error(StatusCode::SERVICE_UNAVAILABLE, "Sidecar Python indisponível.");
+    };
+    match sidecar.call("youtube_search", body, Duration::from_secs(30)).await {
+        Ok(data) => Json(data).into_response(),
+        Err(err) => json_error(StatusCode::SERVICE_UNAVAILABLE, err),
+    }
+}
+
+async fn handle_desktop_youtube_metadata(
+    State(state): State<Arc<ServerState>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    if !state.allow_loopback_admin || !is_loopback_ip(addr.ip()) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    if let Err(resp) = check_loopback_origin(&headers, true) {
+        return resp;
+    }
+    let Some(sidecar) = state.sidecar.clone() else {
+        return json_error(StatusCode::SERVICE_UNAVAILABLE, "Sidecar Python indisponível.");
+    };
+    match sidecar.call("youtube_metadata", body, Duration::from_secs(30)).await {
+        Ok(data) => Json(data).into_response(),
+        Err(err) => json_error(StatusCode::SERVICE_UNAVAILABLE, err),
+    }
+}
+
+async fn handle_desktop_align_post(
+    State(state): State<Arc<ServerState>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    if !state.allow_loopback_admin || !is_loopback_ip(addr.ip()) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    if let Err(resp) = check_loopback_origin(&headers, true) {
+        return resp;
+    }
+    let Some(sidecar) = state.sidecar.clone() else {
+        return json_error(StatusCode::SERVICE_UNAVAILABLE, "Sidecar Whisper indisponível.");
+    };
+    let audio_filename = body["audioFilename"].as_str().unwrap_or_default().trim().to_string();
+    let plain_lyrics = body["plainLyrics"].as_str().unwrap_or_default().trim().to_string();
+    if !valid_safe_media_name(&audio_filename) || plain_lyrics.is_empty() {
+        return json_error(StatusCode::BAD_REQUEST, "Arquivo de áudio ou letra inválidos.");
+    }
+    let audio_path = state.music_dir().join(&audio_filename);
+    if fs::metadata(&audio_path).await.is_err() {
+        return json_error(StatusCode::NOT_FOUND, "Arquivo de áudio não encontrado.");
+    }
+    let job_id = uuid::Uuid::new_v4().to_string();
+    let now = now_secs_f64();
+    {
+        let mut jobs = state.align_jobs.lock().await;
+        jobs.retain(|_, v| {
+            let terminal = matches!(v["stage"].as_str(), Some("done" | "error" | "missing"));
+            !terminal || (now - v["created"].as_f64().unwrap_or(0.0)) <= ALIGN_JOB_TTL_SECS
+        });
+        if jobs.len() >= MAX_ALIGN_JOBS {
+            let drop_key = jobs
+                .iter()
+                .find(|(_, v)| matches!(v["stage"].as_str(), Some("done" | "error" | "missing")))
+                .map(|(k, _)| k.clone());
+            if let Some(k) = drop_key {
+                jobs.remove(&k);
+            }
+        }
+        jobs.insert(
+            job_id.clone(),
+            json!({
+                "id": job_id,
+                "stage": "starting",
+                "progress": 10,
+                "message": "Iniciando alinhamento em subprocesso isolado…",
+                "created": now,
+            }),
+        );
+    }
+    let state_bg = state.clone();
+    let job_id_bg = job_id.clone();
+    tokio::spawn(async move {
+        let res = sidecar
+            .call(
+                "whisper_align",
+                json!({ "audioPath": audio_path.to_string_lossy(), "plainLyrics": plain_lyrics }),
+                Duration::from_secs(330),
+            )
+            .await;
+        let mut jobs = state_bg.align_jobs.lock().await;
+        if let Some(entry) = jobs.get_mut(&job_id_bg) {
+            match res {
+                Ok(data) => {
+                    entry["stage"] = json!("done");
+                    entry["progress"] = json!(100);
+                    entry["message"] = json!("Alinhamento concluído.");
+                    entry["result"] = data;
+                }
+                Err(err) => {
+                    entry["stage"] = json!("error");
+                    entry["message"] = json!(err);
+                }
+            }
+        }
+    });
+    (StatusCode::ACCEPTED, Json(json!({ "id": job_id, "stage": "starting" }))).into_response()
+}
+
+async fn handle_desktop_align_get(
+    State(state): State<Arc<ServerState>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    AxumPath(job_id): AxumPath<String>,
+) -> Response {
+    if !state.allow_loopback_admin || !is_loopback_ip(addr.ip()) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let jobs = state.align_jobs.lock().await;
+    match jobs.get(&job_id) {
+        Some(job) => Json(job.clone()).into_response(),
+        None => json_error(StatusCode::NOT_FOUND, "Processamento não encontrado."),
+    }
+}
+
+fn static_mime_for_file(path: &std::path::Path) -> &'static str {
+    match path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("html") => "text/html; charset=utf-8",
+        Some("js") => "text/javascript; charset=utf-8",
+        Some("css") => "text/css; charset=utf-8",
+        Some("json") => "application/json; charset=utf-8",
+        Some("svg") => "image/svg+xml",
+        Some("png") => "image/png",
+        Some("ico") => "image/x-icon",
+        Some("webp") => "image/webp",
+        Some("ttf") => "font/ttf",
+        Some("woff2") => "font/woff2",
+        Some("otf") => "font/otf",
+        Some("txt") | Some("md") => "text/plain; charset=utf-8",
+        Some("mp3") => "audio/mpeg",
+        Some("wav") => "audio/wav",
+        Some("ogg") => "audio/ogg",
+        _ => "application/octet-stream",
+    }
+}
+
+fn resolve_allowed_static(root: &std::path::Path, raw_path: &str) -> Option<PathBuf> {
+    if raw_path.contains('\\') || raw_path.contains('\0') || raw_path.contains("..") {
+        return None;
+    }
+    let rel = raw_path.trim_start_matches('/');
+    if rel.is_empty() {
+        return None;
+    }
+    let parts: Vec<&str> = rel.split('/').collect();
+    if parts.iter().any(|p| p.is_empty() || p.starts_with('.')) {
+        return None;
+    }
+    let allowed = if parts.len() == 1 {
+        STATIC_ROOT_FILES.contains(&parts[0])
+    } else {
+        let ext = parts
+            .last()
+            .and_then(|name| name.rsplit_once('.'))
+            .map(|(_, e)| e.to_ascii_lowercase())
+            .unwrap_or_default();
+        match parts[0] {
+            "audio" => matches!(ext.as_str(), "js" | "css" | "txt" | "md"),
+            "fonts" => matches!(ext.as_str(), "ttf" | "woff2" | "otf" | "txt"),
+            "branding" => matches!(ext.as_str(), "svg" | "png" | "ico" | "webp"),
+            "sounds" => matches!(ext.as_str(), "mp3" | "wav" | "ogg"),
+            _ => false,
+        }
+    };
+    if !allowed {
+        return None;
+    }
+    let mut candidate = root.to_path_buf();
+    for p in parts {
+        candidate.push(p);
+    }
+    if candidate.is_file() {
+        Some(candidate)
+    } else {
+        None
+    }
+}
+
+async fn handle_desktop_static(
+    State(state): State<Arc<ServerState>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    req: Request,
+) -> Response {
+    if !state.allow_loopback_admin || !is_loopback_ip(addr.ip()) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let Some(root) = &state.static_root else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let Some(file_path) = resolve_allowed_static(root, req.uri().path()) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    match fs::read(&file_path).await {
+        Ok(bytes) => (
+            [(header::CONTENT_TYPE, HeaderValue::from_static(static_mime_for_file(&file_path)))],
+            bytes,
+        )
+            .into_response(),
+        Err(_) => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
 pub fn build_router(state: Arc<ServerState>) -> Router {
     Router::new()
         .route("/", get(handle_root_or_desktop))
@@ -1663,9 +2189,24 @@ pub fn build_router(state: Arc<ServerState>) -> Router {
         .route("/api/health", get(handle_health))
         .route("/api/capabilities", get(handle_capabilities))
         .route("/api/build-mode", get(handle_build_mode))
-        .route("/api/library", get(handle_desktop_library_get))
+        .route(
+            "/api/library",
+            get(handle_desktop_library_get).post(handle_desktop_library_post),
+        )
+        .route("/api/library/{id}", delete(handle_desktop_library_delete))
+        .route("/api/files/{name}", put(handle_desktop_file_put))
+        .route(
+            "/api/mvsep/config",
+            get(handle_desktop_mvsep_get).post(handle_desktop_mvsep_post),
+        )
+        .route("/api/youtube/status", get(handle_desktop_youtube_status))
+        .route("/api/youtube/search", post(handle_desktop_youtube_search))
+        .route("/api/youtube/metadata", post(handle_desktop_youtube_metadata))
+        .route("/api/auto-sync/align", post(handle_desktop_align_post))
+        .route("/api/auto-sync/align/{id}", get(handle_desktop_align_get))
         .route("/music/{name}", get(handle_desktop_music))
         .route("/api/remote/ws", get(handle_ws))
+        .fallback(handle_desktop_static)
         .route(
             "/api/remote/state",
             get(handle_get_state).post(handle_admin_state_post),
@@ -1777,6 +2318,8 @@ mod tests {
                 static_root: None,
                 allow_loopback_admin,
                 on_save_mvsep_key: None,
+                on_read_mvsep_key: None,
+                sidecar: None,
             },
         )
         .await
@@ -2063,6 +2606,113 @@ mod tests {
         assert_eq!(pushed_val["type"], "state");
         assert_eq!(pushed_val["data"]["title"], "Ao Vivo");
         assert_eq!(pushed_val["data"]["singer"], "João");
+
+        let _ = fs::remove_dir_all(dir).await;
+    }
+
+    #[tokio::test]
+    async fn desktop_static_library_upload_csrf_and_mvsep() {
+        let dir = std::env::temp_dir().join(format!("voxstage-desktop-{}", uuid::Uuid::new_v4()));
+        let static_dir = dir.join("static");
+        fs::create_dir_all(dir.join("music")).await.unwrap();
+        fs::create_dir_all(&static_dir).await.unwrap();
+        fs::write(static_dir.join("index.html"), b"<html>ok</html>").await.unwrap();
+        fs::write(static_dir.join("app.js"), b"console.log('ok');").await.unwrap();
+        fs::write(static_dir.join("server.py"), b"# secret").await.unwrap();
+
+        let saved_key = Arc::new(StdMutex::new(Option::<String>::None));
+        let key_write = saved_key.clone();
+        let key_read = saved_key.clone();
+        let handle = start_listener(
+            SocketAddr::from(([127, 0, 0, 1], 0)),
+            HostConfig {
+                data_dir: dir.clone(),
+                host_type: "pc".to_string(),
+                port: 0,
+                remote_html: b"<html>remote</html>".to_vec(),
+                static_root: Some(static_dir),
+                allow_loopback_admin: true,
+                on_save_mvsep_key: Some(Arc::new(move |k| {
+                    *key_write.lock().unwrap() = if k.is_empty() { None } else { Some(k) };
+                    Ok(())
+                })),
+                on_read_mvsep_key: Some(Arc::new(move || Ok(key_read.lock().unwrap().clone()))),
+                sidecar: None,
+            },
+        )
+        .await
+        .unwrap();
+        let base = format!("http://{}", handle.local_addr());
+        let client = reqwest::Client::new();
+
+        // Allowlist serves app.js and blocks server.py
+        assert_eq!(client.get(format!("{base}/app.js")).send().await.unwrap().status(), 200);
+        assert_eq!(client.get(format!("{base}/server.py")).send().await.unwrap().status(), 404);
+
+        // CSRF guard rejects foreign Origin and text/plain with Origin
+        assert_eq!(
+            client
+                .post(format!("{base}/api/library"))
+                .header("Origin", "https://evil.example")
+                .header("Content-Type", "application/json")
+                .body("{\"id\":\"abc\"}")
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            403
+        );
+        assert_eq!(
+            client
+                .post(format!("{base}/api/library"))
+                .header("Origin", format!("{base}"))
+                .header("Content-Type", "text/plain")
+                .body("{\"id\":\"abc\"}")
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            415
+        );
+
+        // PUT /api/files rejects .html and accepts .wav
+        let bad_name = format!("{}.html", uuid::Uuid::new_v4());
+        assert_eq!(
+            client.put(format!("{base}/api/files/{bad_name}")).body(b"<x>".to_vec()).send().await.unwrap().status(),
+            400
+        );
+        let shared = format!("{}.wav", uuid::Uuid::new_v4());
+        assert_eq!(
+            client.put(format!("{base}/api/files/{shared}")).body(b"RIFFWAVE".to_vec()).send().await.unwrap().status(),
+            201
+        );
+
+        // Reference-counted DELETE keeps shared media until last referencing song is gone
+        let id1 = uuid::Uuid::new_v4().to_string();
+        let id2 = uuid::Uuid::new_v4().to_string();
+        for id in [&id1, &id2] {
+            let resp = client
+                .post(format!("{base}/api/library"))
+                .json(&json!({ "id": id, "title": "Ref", "inst": shared }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), 201);
+        }
+        assert_eq!(client.delete(format!("{base}/api/library/{id1}")).send().await.unwrap().status(), 200);
+        assert!(dir.join("music").join(&shared).is_file());
+        assert_eq!(client.delete(format!("{base}/api/library/{id2}")).send().await.unwrap().status(), 200);
+        assert!(!dir.join("music").join(&shared).exists());
+
+        // MVSep config hook
+        let before: Value = client.get(format!("{base}/api/mvsep/config")).send().await.unwrap().json().await.unwrap();
+        assert_eq!(before["configured"], false);
+        assert_eq!(
+            client.post(format!("{base}/api/mvsep/config")).json(&json!({ "token": "mvsep_secret_123456" })).send().await.unwrap().status(),
+            200
+        );
+        let after: Value = client.get(format!("{base}/api/mvsep/config")).send().await.unwrap().json().await.unwrap();
+        assert_eq!(after["configured"], true);
 
         let _ = fs::remove_dir_all(dir).await;
     }
